@@ -1,0 +1,776 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>ProfileRotator v0.6 — banc d'essai UI + flux complet</title>
+<style>
+  body { margin: 0; padding: 16px; background: #1e1f22; color: #eee; font: 13px/1.4 system-ui, sans-serif; }
+  #panel { max-width: 760px; }
+  .bd-button { background: #5865f2; color: #fff; border: 0; border-radius: 4px; padding: 4px 10px; margin: 2px; cursor: pointer; font-size: 13px; }
+  .bd-button:disabled { opacity: .5; }
+  .bd-text-input, .bd-select { background: #1e1f22; color: #eee; border: 1px solid #494b4f; border-radius: 4px; padding: 4px 6px; font: inherit; }
+  :root { --text-normal: #eee; --text-muted: #9a9b9e; --background-secondary-alt: #2b2d31; --background-secondary: #313338; --background-floating: #111; --text-positive: #57f287; --text-danger: #ed4245; --background-message-highlight: rgba(88,101,242,.2); }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: #9a9b9e; margin: 18px 0 8px; }
+  .ok { color: #57f287; } .err { color: #ed4245; }
+  pre { background: #111; padding: 8px; border-radius: 6px; max-height: 400px; overflow: auto; font-size: 11px; }
+</style>
+</head>
+<body>
+<h2 id="mode"></h2>
+<div id="checks"></div>
+<h2>Panneau de réglages (rendu avec React + BdApi simulé)</h2>
+<div id="panel"></div>
+<h2>Résultats JSON</h2>
+<pre id="out"></pre>
+
+<script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script>
+  // ---- BdApi simulé : enregistre tous les appels (Discord via HTTP interne ou fetch+token, Imgur)
+  const MODE = location.hash === "#http" ? "http" : "fetch";
+  const calls = [];
+  const toasts = [];
+  const db = { bio: "Ma bio actuelle", status: "statut 😎", avatarHash: "av0", n: 0 };
+  const ME = { id: "1", username: "moi", global_name: "Mon Nom", avatar: "av0" }; // l'utilisateur tel que le client le garde en cache (mutable)
+  // ---- Ce que le VRAI client Discord garde pour ton compte (d'après son code) ----
+  // UserProfileStore.getUserProfile(id) renvoie l'enregistrement lui-même (pas une copie) ; YABDP4Nitro en
+  // profite pour recalculer les couleurs du thème à partir de la bio en cache, à CHAQUE lecture ; la couleur
+  // affichée par ta fiche vaut themeColors[0] ?? accentColor. Ce cache survit aux redémarrages de Discord.
+  const tagReveal = t => [...String(t ?? "")].map(ch => { const cp = ch.codePointAt(0); return cp > 0xE0000 && cp < 0xE0080 ? String.fromCodePoint(cp - 0xE0000) : ch; }).join("");
+  window.__clientProfile = { bio: "Ma bio actuelle" };
+  window.__profileChanges = 0; // emitChange() du store : l'interface est prévenue de relire ta fiche
+  const UserProfileStore = {
+    getUserProfile() {
+      const p = window.__clientProfile;
+      if (p && typeof p.bio === "string") { const m = tagReveal(p.bio).match(/\[#([0-9a-f]{6}),#([0-9a-f]{6})\]/); if (m) p.themeColors = [parseInt(m[1], 16), parseInt(m[2], 16)]; }
+      return p;
+    },
+    emitChange() { window.__profileChanges += 1; }
+  };
+  // « fetchProfile » du client (module UserProfileModalActionCreators) : re-télécharge la fiche et la range dans
+  // le store. Dans le vrai client sa clé d'export est minifiée (eO) : introuvable par son nom.
+  window.__profileFetches = [];
+  const profileHelpers = {
+    async eO(userId) {
+      // comme dans Discord : dispatch({type:"USER_PROFILE_FETCH_START", userId}) ; http.get({url: Endpoints.USER_PROFILE(userId)}) ;
+      // puis dispatch({type:"USER_PROFILE_FETCH_SUCCESS", userProfile: réponse})
+      window.__profileFetches.push({ userId });
+      if (window.__fetchHang) return new Promise(() => {});
+      if (window.__fetchFails) throw new Error("Discord HTTP 500: boomer");
+      if (window.__fetchStale) return; // le serveur a répondu l'ancienne version
+      window.__clientProfile = { userId, bio: db.bio, accentColor: db.accent_color ?? null, premiumType: 0, fetchEndedAt: Date.now() };
+    }
+  };
+  const namesakeModule = { fetchProfile() { throw new Error("un autre module qui porte le même nom de clé"); }, fetchUserProfile() { throw new Error("idem"); } };
+  // Le dispatcher : après un PATCH /users/@me, Discord prévient ses stores avec CURRENT_USER_UPDATE (USER_UPDATE
+  // est ignoré pour ton propre compte).
+  window.__dispatched = [];
+  const dispatcher = { dispatch(action) { window.__dispatched.push(action.type); if (action.type === "CURRENT_USER_UPDATE" && action.user?.id === ME.id) Object.assign(ME, action.user); } };
+  window.__calls = calls; window.__toasts = toasts; window.__expectedErrorCount = 0; window.__db = db; window.__ME = ME; window.__imgurUploads = []; window.__imgurDeleted = [];
+
+  const discordResponse = (method, url, body, record = true) => {
+    if (record) calls.push({ via: "http", method, url, body });
+    if (window.__failApi && method === "PATCH") throw new Error("Discord HTTP 500: boomer");
+    if (url === "/users/@me/profile") {
+      if (method === "PATCH") { db.bio = window.__apiLoseBio ? "" : body.bio; if ("accent_color" in body) db.accent_color = body.accent_color; return Promise.resolve({ bio: db.bio, accent_color: db.accent_color ?? null }); }
+      return Promise.resolve({ bio: window.__apiBioEmpty ? "" : db.bio, user_profile: { accent_color: db.accent_color ?? null } });
+    }
+    if (url === "/users/@me") {
+      if (method === "PATCH") {
+        if (body && "avatar" in body) db.avatarHash = "av" + (++db.n);
+        if (body && "accent_color" in body) db.accent_color = body.accent_color;
+      }
+      return Promise.resolve({ id: "1", username: "moi", global_name: "Mon Nom", avatar: db.avatarHash, accent_color: db.accent_color ?? null });
+    }
+    if (url === "/users/@me/settings") {
+      if (method === "PATCH") db.status = body.custom_status ? (body.custom_status.text ?? "") : "";
+      return Promise.resolve({ custom_status: db.status ? { text: db.status, emoji: null } : null });
+    }
+    return Promise.resolve({});
+  };
+  const fakeHttp = { get: c => discordResponse("GET", c.url), patch: c => discordResponse("PATCH", c.url, c.body), post: () => {}, put: () => {}, del: () => {}, delete: () => {} };
+
+  const dataStore = {};
+  dataStore["ProfileRotator.settings"] = { startupDiag: false }; // le diagnostic au démarrage est testé explicitement à la fin
+  const BdApi = window.BdApi = {
+    React: window.React,
+    Components: {
+      Button: ({ children, onClick, disabled, title }) => window.React.createElement("button", { onClick, disabled, title, className: "bd-button" }, children),
+      Switch: ({ checked, onChange }) => window.React.createElement("input", { type: "checkbox", checked, onChange: e => onChange(e.target.checked) })
+    },
+    Data: { load: (n, k) => dataStore[n + "." + k], save: (n, k, v) => { dataStore[n + "." + k] = JSON.parse(JSON.stringify(v)); } },
+    DOM: { addStyle: (id, css) => { const s = document.createElement("style"); s.id = "bd-style-" + id; s.textContent = css; document.head.appendChild(s); }, removeStyle: id => document.getElementById("bd-style-" + id)?.remove() },
+    Logger: { log: (...a) => console.log("[log]", ...a), warn: (...a) => console.warn("[warn]", ...a), error: (...a) => console.error("[err]", ...a) },
+    UI: { showToast: (msg, opts) => toasts.push({ msg, type: opts?.type }) },
+    Clipboard: { paste: () => window.__clipboardHang ? new Promise(() => {}) : Promise.resolve(window.__clipboard ?? null) },
+    Webpack: MODE === "http"
+      ? { getByKeys: (...keys) => (keys.includes("patch") ? fakeHttp : keys.includes("_dispatcher") ? { _dispatcher: dispatcher } : null), getModule: () => null, getModules: () => [namesakeModule, profileHelpers], Stores: { UserStore: { getCurrentUser: () => ME }, UserProfileStore } }
+      : { getByKeys: () => null, getModule: () => null, getModules: () => [], Stores: { UserStore: { getCurrentUser: () => ME }, UserProfileStore, AuthenticationStore: { getToken: () => "fake-token" }, PresenceStore: { getActivities: () => [{ id: "custom", name: "Custom Status", state: db.status, emoji: null }] } } },
+    Net: {
+      fetch: async (url, opts) => {
+        calls.push({ via: "fetch", url, method: opts?.method, headers: opts?.headers, body: opts?.body });
+        if (url.endsWith("/collectibles.json")) return Response.json([{ name: "Halloween", products: [
+          { name: "Chat", items: [{ type: 0, sku_id: "1287835633485877369" }] },
+          { name: "Graffiti", items: [{ type: 1, sku_id: "1158572178179108968" }] }
+        ] }]);
+        if (url.startsWith("https://api.imgur.com/3/image")) {
+          if (opts?.method === "DELETE") { window.__imgurDeleted.push(url); return new Response(JSON.stringify({ status: 200, success: true, data: true }), { status: 200 }); }
+          if (window.__failImgur) return new Response(JSON.stringify({ success: false, data: { error: "panne simulée", code: 500 } }), { status: 500 });
+          const auth = opts?.headers?.Authorization ?? "";
+          window.__imgurUploads.push(auth);
+          if (!auth.startsWith("Client-ID ")) return new Response(JSON.stringify({ success: false, data: { error: "Unauthorized", status: 403 } }), { status: 403 });
+          return new Response(JSON.stringify({ success: true, data: { id: "UpL0ad1", link: "https://i.imgur.com/UpL0ad1.png", deletehash: "del123" } }), { status: 200 });
+        }
+        if (url.startsWith("https://imgur.com/a/")) {
+          // comme la vraie page de publication Imgur : og:image = couverture (?fb), twitter:image = l'image
+          const id = url.match(/\/a\/([A-Za-z0-9]+)/)?.[1] ?? "R4dvMfB";
+          const hash = id === "R4dvMfB" ? "XCn5CK3h" : id.padEnd(7, "x").slice(0, 7);
+          const html = `<html><head><meta property="og:image:width" content="600"><meta property="og:image" data-react-helmet="true" content="https://i.imgur.com/${hash.slice(0, 6)}.png?fb"><meta name="twitter:image" data-react-helmet="true" content="https://i.imgur.com/${hash}.jpg"></head><body></body></html>`;
+          return new Response(html, { status: 200, headers: { "Content-Type": "text/html" } });
+        }
+        // CDN Imgur : renvoie une vraie image (dégradé rose → bleu du fixture banner.jpg)
+        if (url.startsWith("https://i.imgur.com/")) {
+          const fx = window.FIXTURES.find(f => f.name === "banner.jpg");
+          const blob = await (await fetch(fx.dataUrl)).blob();
+          return new Response(blob, { status: 200, headers: { "Content-Type": "image/jpeg" } });
+        }
+        if (url.startsWith("https://discord.com/")) {
+          const path = url.replace("https://discord.com/api/v9", "");
+          // Comme le vrai Discord : une écriture (PATCH) sans X-Super-Properties → 400 avec un corps vide.
+          if (opts?.method === "PATCH" && !opts?.headers?.["X-Super-Properties"]) return new Response("", { status: 400 });
+          const body = opts?.body ? JSON.parse(opts.body) : undefined;
+          let res;
+          try { res = await discordResponse(opts?.method ?? "GET", path, body, false); }
+          catch (e) {
+            return new Response(JSON.stringify({ code: 0, message: "boomer", errors: { bio: { _errors: [{ code: "BASE_TYPE_MAX_LENGTH", message: "Must be 1900 or fewer in length." }] } } }), { status: 500 });
+          }
+          return new Response(JSON.stringify(res), { status: 200 });
+        }
+        return new Response("inconnu", { status: 404 });
+      }
+    }
+  };
+  window.module = { exports: {} };
+</script>
+<script src="ProfileRotator.plugin.js"></script>
+<script src="test/fixtures.js"></script>
+<script>
+(async () => {
+  const checks = document.getElementById("checks");
+  const out = { mode: MODE, checks: [] };
+  document.getElementById("mode").textContent = "Mode BdApi simulé : " + (MODE === "http" ? "module HTTP interne de Discord" : "fallback fetch + token");
+  const check = (label, ok, detail = "") => {
+    out.checks.push({ label, ok, detail: String(detail) });
+    checks.insertAdjacentHTML("beforeend", `<div class="${ok ? "ok" : "err"}">${ok ? "✔" : "✖"} ${label}${detail ? " — " + detail : ""}</div>`);
+  };
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const until = async (fn, timeout = 8000) => { const t = Date.now(); while (Date.now() - t < timeout) { if (fn()) return true; await sleep(50); } return false; };
+  const dataUrlToFile = async fx => { const b = await (await fetch(fx.dataUrl)).blob(); return new File([b], fx.name, { type: b.type }); };
+  const fx = name => window.FIXTURES.find(f => f.name === name);
+  const setFiles = (input, files) => { const dt = new DataTransfer(); files.forEach(f => dt.items.add(f)); input.files = dt.files; input.dispatchEvent(new Event("change", { bubbles: true })); };
+  const dropFiles = (el, files) => { const dt = new DataTransfer(); files.forEach(f => dt.items.add(f)); el.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt })); };
+  const setValue = (el, value) => { const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; Object.getOwnPropertyDescriptor(proto, "value").set.call(el, value); el.dispatchEvent(new Event("input", { bubbles: true })); };
+  const btn = text => [...document.querySelectorAll("#panel button")].find(b => b.textContent.trim() === text);
+  const q = sel => document.querySelector(sel), qa = sel => [...document.querySelectorAll(sel)];
+  const reveal = t => [...t].map(ch => { const cp = ch.codePointAt(0); return cp > 0xE0000 && cp < 0xE0080 ? String.fromCodePoint(cp - 0xE0000) : ch; }).join("");
+  const API = "https://discord.com/api/v9";
+  const urlOf = c => String(c.url ?? "").replace(API, "");
+  const bodyOf = c => (typeof c.body === "string" && String(c.url).startsWith(API) ? JSON.parse(c.body) : c.body);
+  const isDiscord = c => String(c.url ?? "").startsWith(API) || String(c.url ?? "").startsWith("/");
+  const bioPatch = list => { const c = list.find(x => urlOf(x) === "/users/@me/profile" && x.method === "PATCH"); return c ? reveal(bodyOf(c).bio) : null; };
+  const lastBioPatch = list => { const c = list.filter(x => urlOf(x) === "/users/@me/profile" && x.method === "PATCH").at(-1); return c ? reveal(bodyOf(c).bio) : null; };
+  const rgb = hex => { const [r, g, b] = Core_hex(hex); return `rgb(${r}, ${g}, ${b})`; };
+  function Core_hex(hex) { const n = parseInt(hex.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+  const colorsOf = bio => (bio?.match(/\[#([0-9a-f]{6}),#([0-9a-f]{6})\]/) ?? []).slice(1);
+  const bannerOf = bio => bio?.match(/B\{([A-Za-z0-9]+)\}/)?.[1] ?? null;
+  const status = () => (q("#panel .pr-topbar")?.textContent ?? "") + " | " + qa("#panel .pr-status").map(e => e.textContent).join(" | ");
+  const openTab = async prefix => { const t = qa("#panel .pr-tab").find(b => b.textContent.trim().startsWith(prefix)); if (!t) throw new Error("Onglet introuvable : " + prefix); t.click(); await sleep(60); };
+  let Core_slotNumber = now => 0, Core_slotStart = () => new Date(), Core_trackSlots = () => ({}); // redéfinis après chargement du plugin
+  const sinceAgo = (track, slotsAgo) => { track.activeSinceMs = Core_slotStart(Core_slotNumber(Date.now()) - slotsAgo).getTime(); };
+  const sinceSlotOf = track => Core_trackSlots(track).activeSinceSlot;
+
+  try {
+    const Plugin = module.exports;
+    const Core = Plugin.Core;
+    const plugin = new Plugin();
+    Core_slotNumber = now => Core.slotNumber(now, 0);
+    Core_slotStart = slot => Core.slotStart(slot, 0);
+    Core_trackSlots = track => Core.trackSlots(track, 0);
+    plugin.start();
+    clearInterval(plugin.timers.interval); clearTimeout(plugin.timers.timeout); // banc déterministe : check() est appelé à la main
+    const resyncClientProfile = plugin.resyncClientProfile.bind(plugin); // testée explicitement plus bas ; le minuteur du démarrage est neutralisé ici pour que le banc reste déterministe
+    plugin.resyncClientProfile = async () => ({});
+    window.__plugin = plugin;
+    const root = ReactDOM.createRoot(document.getElementById("panel"));
+    root.render(plugin.getSettingsPanel());
+    const mins = Core.parseHHMM("00:00");
+    const nowSlot = () => Core.slotNumber(Date.now(), mins);
+
+    check("Panneau rendu sans exception (React 18) avec 3 onglets", await until(() => qa("#panel .pr-tab").length === 3), qa("#panel .pr-tab").map(e => e.textContent).join(" / "));
+    check("Migration v0.1 → v0.2 : état initial propre", plugin.state.activeIndex === null && plugin.state.banner && typeof plugin.state.banner.attempts === "object");
+    check("« fetchProfile » de Discord repéré par son code, pas par son nom (clé minifiée) — et pas un homonyme", MODE !== "http" || Plugin.Api.findFetchProfile() === profileHelpers.eO, String(Plugin.Api.findFetchProfile()).slice(0, 60));
+    check("Sans ce repérage (client où il est introuvable) : signalé, sans erreur", MODE === "http" || Plugin.Api.findFetchProfile() === null, String(Plugin.Api.findFetchProfile()));
+
+    // --- 1) import par GLISSER-DÉPOSER sur la zone des pps : la modale de recadrage centrée s'ouvre pour chaque image
+    const dropZone = q("#panel .pr-drop");
+    dropFiles(dropZone, await Promise.all([fx("photo-avatar.jpg"), fx("photo-cat.jpg"), fx("photo-neon.jpg")].map(dataUrlToFile)));
+    check("Recadrage proposé en modale centrée (1/3, cercle = ce que Discord affiche)", await until(() => q("#panel .pr-modal-bg") !== null && getComputedStyle(q("#panel .pr-modal-bg")).position === "fixed" && q("#panel .pr-crop-frame img") !== null && /Recadrer la pp/.test(q("#panel .pr-crop .pr-h")?.textContent ?? "") && /photo-avatar/.test(q("#panel .pr-crop .pr-h")?.textContent ?? "") && /\(1\/3\)/.test(q("#panel .pr-crop .pr-h")?.textContent ?? ""), 8000), q("#panel .pr-crop")?.textContent?.slice(0, 120));
+    check("Recadreuse : zoom, position, 3 boutons", q("#panel .pr-crop input[type=range]")?.value === "1" && !!btn("Centrer") && !!btn("Valider le recadrage") && !!btn("Sans recadrer") && !!btn("Annuler"));
+    btn("Valider le recadrage").click();
+    check("2e pp → recadrage proposé aussi", await until(() => /photo-cat/.test(q("#panel .pr-crop .pr-h")?.textContent ?? "") && q("#panel .pr-crop-frame img") !== null, 8000));
+    btn("Sans recadrer").click();
+    check("3e pp → recadrage proposé aussi", await until(() => /photo-neon/.test(q("#panel .pr-crop .pr-h")?.textContent ?? "") && q("#panel .pr-crop-frame img") !== null, 8000));
+    setValue(q("#panel .pr-crop input[type=range]"), "1.5");
+    btn("Valider le recadrage").click();
+    check("Recadrage terminé pour les 3 images", await until(() => q("#panel .pr-crop") === null, 8000));
+    check("3 pps importées par glisser-déposer", await until(() => plugin.entries.length === 3 && qa("#panel .pr-entry").length === 3), plugin.entries.map(e => e.name).join(","));
+    check("Vignettes affichées (blob: URLs depuis IndexedDB)", await until(() => qa("#panel .pr-entry img.pr-thumb:not(.banner)").filter(i => i.src.startsWith("blob:")).length >= 3));
+    check("Aperçu de la carte de profil affiché avec mon nom", q("#panel .pr-card") && q("#panel .pr-card-name")?.textContent === "Mon Nom");
+    check("Aperçu : dégradé = couleurs de la pp", (q("#panel .pr-card")?.getAttribute("style") ?? "").includes(rgb(plugin.entries[0].avatar.colors.primary)), q("#panel .pr-card")?.getAttribute("style"));
+    check("Sélecteurs de couleur par pp (2 par entrée)", qa("#panel .pr-entry input[type=color]").length === 6);
+    check("État : première pp annoncée", /première : #1/.test(status()), status());
+
+    // --- 2) durée : pp1 pendant 3 jours
+    setValue(q("#panel .pr-dur input"), "3");
+    check("Durée pp1 = 3 jours", await until(() => plugin.entries[0].duration === 3), plugin.entries[0].duration);
+    setValue(qa("#panel .pr-dur input")[1], "0"); // 0 → ramené à 1
+    check("Durée 0 → ramenée à 1 jour", plugin.entries[1].duration === 1);
+
+    // --- 3) « Appliquer la pp suivante maintenant »
+    const t0 = calls.length;
+    btn("Appliquer la pp suivante maintenant").click();
+    await until(() => calls.slice(t0).some(c => urlOf(c) === "/users/@me/profile" && c.method === "PATCH"), 15000);
+    await sleep(400);
+    const c1 = calls.slice(t0);
+    const via = MODE === "http" ? "http" : "fetch";
+    check("Appels Discord via " + via, c1.filter(isDiscord).length > 0 && c1.filter(isDiscord).every(c => c.via === via), [...new Set(c1.map(c => c.via))].join(","));
+    check("Avatar : PATCH /users/@me avec data URL image", /^data:image\/(png|jpeg);base64,/.test(bodyOf(c1.find(c => urlOf(c) === "/users/@me" && c.method === "PATCH") ?? {})?.avatar ?? ""));
+    const bio1 = bioPatch(c1);
+    check("Bio : texte + couleurs 3y3, pas de bannière (mode associé, aucune définie)", bio1?.startsWith("Ma bio actuelle ") && colorsOf(bio1).length === 2 && bannerOf(bio1) === null, bio1);
+    check("Couleur de bannière publique (accent_color) envoyée à Discord", db.accent_color === Core.hexToInt(plugin.entries[0].avatar.colors.primary), `${db.accent_color} vs ${Core.hexToInt(plugin.entries[0].avatar.colors.primary)}`);
+    check("État : pp1 active, période de 3 jours", plugin.state.activeIndex === 0 && sinceSlotOf(plugin.state) === nowSlot() && typeof plugin.state.activeSinceMs === "number");
+    check("Avatar vérifié auprès de Discord et appliqué au cache du client", ME.avatar === db.avatarHash && /avatar Discord : av\d+… → av\d+… · interface : .+ · cache du client : à jour ✔/.test(plugin.lastResult.avatar?.detail ?? ""), `${plugin.lastResult.avatar?.detail} | client=${ME.avatar} discord=${db.avatarHash}`);
+    check("Client prévenu comme Discord le fait lui-même après un PATCH /users/@me (CURRENT_USER_UPDATE ; USER_UPDATE est ignoré pour ton propre compte)", MODE !== "http" || (window.__dispatched.includes("CURRENT_USER_UPDATE") && !window.__dispatched.includes("USER_UPDATE") && /client prévenu \(CURRENT_USER_UPDATE\)/.test(plugin.lastResult.avatar?.detail ?? "")), `${window.__dispatched.join(",")} | ${plugin.lastResult.avatar?.detail}`);
+    check("Toast de succès sans note « client »", toasts.at(-1)?.type === "success" && !/client/.test(toasts.at(-1)?.msg ?? ""), toasts.at(-1)?.msg);
+    const trackLine = () => q("#panel .pr-topbar .pr-muted")?.textContent ?? "";
+    check("Statut affiché : active depuis… prochaine dans 3 jours", /pp #1 « photo-avatar » active depuis/.test(trackLine()) && /prochaine \(#2 « photo-cat »\)/.test(trackLine()), trackLine());
+    const endText = trackLine().split(" le ").at(-1).replace(/\.$/, "");
+    check("Date du prochain changement = dans 3 jours", !!endText && Core.formatDateTime(Core.slotStart(nowSlot() + 3, mins)) === endText, `${endText} vs ${Core.formatDateTime(Core.slotStart(nowSlot() + 3, mins))}`);
+
+    // --- 4) planning automatique : rien pendant la durée, bascule quand elle est écoulée
+    const before = calls.length; plugin.check(); await sleep(300);
+    check("check() : rien pendant la durée de pp1", calls.length === before);
+    sinceAgo(plugin.state, 2); plugin.check(); await sleep(300);
+    check("check() : toujours rien à J+2 (durée 3)", calls.length === before);
+    sinceAgo(plugin.state, 3); plugin.check();
+    await until(() => calls.length > before, 15000);
+    check("Rotation auto : le panneau ouvert se rafraîchit tout seul", await until(() => /pp #2 « photo-cat » active/.test(trackLine()), 8000), trackLine());
+    await sleep(400);
+    check("check() : pp2 appliquée à J+3", plugin.state.activeIndex === 1 && /pp #2 « photo-cat » active/.test(trackLine()), trackLine());
+    const c2 = calls.slice(before);
+    check("Rotation auto : toast de succès", toasts.some(t => t.type === "success" && /#2 « photo-cat » appliquée/.test(t.msg)), toasts.at(-1)?.msg);
+    const bio2 = bioPatch(c2);
+    check("Bio : toujours un seul jeu de couleurs (idempotent)", colorsOf(bio2).length === 2 && bio2.startsWith("Ma bio actuelle ") && (bio2.match(/\[#/g) || []).length === 1, bio2);
+    sinceAgo(plugin.state, 1); plugin.check();
+    await until(() => plugin.state.activeIndex === 2, 15000);
+    check("check() : pp3 au créneau suivant (durée pp2 = 1 jour)", plugin.state.activeIndex === 2);
+    // double déclenchement au même instant (minuteur + intervalle) → un seul changement, pas deux
+    const isAvPatch = c => urlOf(c) === "/users/@me" && c.method === "PATCH" && !!bodyOf(c)?.avatar;
+    sinceAgo(plugin.state, 1);
+    const nAv = calls.filter(isAvPatch).length;
+    plugin.check(); plugin.check(); await plugin.queue; await sleep(300);
+    check("Deux check() au même instant → un seul changement d'avatar", calls.filter(isAvPatch).length === nAv + 1 && plugin.state.activeIndex === 0, `${calls.filter(isAvPatch).length - nAv} changement(s)`);
+    plugin.state.activeIndex = 2; plugin.state.activeSinceMs = Date.now(); // remis dans l'état attendu par la suite
+    // Discord fermé plusieurs jours : on saute directement à l'élément du calendrier, avec un seul changement
+    plugin.state.activeIndex = 2; sinceAgo(plugin.state, 11); // durées [3,1,1] : 11 créneaux plus loin → pp1, commencée aujourd'hui
+    const n0 = calls.filter(isAvPatch).length; plugin.check(); await sleep(1500);
+    check("Rattrapage 11 jours d'absence → un seul changement, vers la pp du calendrier", calls.filter(isAvPatch).length === n0 + 1 && plugin.state.activeIndex === 0 && sinceSlotOf(plugin.state) === nowSlot(), `index=${plugin.state.activeIndex} depuis=${sinceSlotOf(plugin.state) - nowSlot()}`);
+    plugin.state.activeIndex = 1; sinceAgo(plugin.state, 4); // → pp1, commencée il y a 2 créneaux (encore 1 jour)
+    const n1 = calls.filter(isAvPatch).length; plugin.check(); await sleep(1500);
+    check("Rattrapage à cheval sur une période → pp commencée il y a 2 jours, 1 seul changement", calls.filter(isAvPatch).length === n1 + 1 && plugin.state.activeIndex === 0 && sinceSlotOf(plugin.state) === nowSlot() - 2, `index=${plugin.state.activeIndex} depuis=${sinceSlotOf(plugin.state) - nowSlot()}`);
+    plugin.state.activeIndex = 0; sinceAgo(plugin.state, 2);
+    const n2 = calls.length; plugin.check(); await sleep(400);
+    check("Rattrapage mais toujours dans la période de pp1 → rien", calls.length === n2 && plugin.state.activeIndex === 0);
+
+    // --- 4bis) CHANGEMENT D'HEURE (horloge simulée) : l'heure choisie est déjà passée depuis la prise de
+    //          service → rattrapage immédiat ; elle est à venir → changement pile à cette heure.
+    const realNow = Date.now;
+    const at = (h, m, sec, dayOffset = 0) => { const d = new Date(); d.setDate(d.getDate() + dayOffset); d.setHours(h, m, sec, 0); return d.getTime(); };
+    try {
+      plugin.entries.forEach(e => e.duration = 1);  // des pps à 1 jour pour ce scénario
+      plugin.state.activeIndex = 2;                 // → la suivante est pp1
+      Date.now = () => at(18, 37, 17);
+      await plugin.rotate({ manual: true });        // pp1 appliquée « maintenant » à 18:37:17 (réglage 00:00)
+      check("Prise de service mémorisée comme instant réel (18:37:17)", plugin.state.activeIndex === 0 && plugin.state.activeSinceMs === at(18, 37, 17), new Date(plugin.state.activeSinceMs).toLocaleString());
+      const nA = calls.length;
+      Date.now = () => at(18, 40, 43);
+      plugin.setSetting("time", "18:39");           // 18:39 est déjà passée → rattrapage immédiat
+      await plugin.queue;
+      check("Heure réglée à 18:39 à 18:40 → la pp change tout de suite (rattrapage)", calls.length > nA && plugin.state.activeIndex === 1, plugin.lastResult.avatar?.text);
+      const nB = calls.length;
+      Date.now = () => at(18, 41, 0);
+      plugin.setSetting("time", "18:45");           // 18:45 est à venir → rien avant
+      await plugin.queue;
+      check("Heure réglée à 18:45 à 18:41 → rien avant 18:45", calls.length === nB && plugin.state.activeIndex === 1);
+      Date.now = () => at(18, 44, 59); plugin.check(); await plugin.queue;
+      check("… toujours rien à 18:44:59", calls.length === nB && plugin.state.activeIndex === 1);
+      Date.now = () => at(18, 45, 0); plugin.check(); await plugin.queue;
+      check("… la pp change à 18:45 pile", calls.length > nB && plugin.state.activeIndex === 2 && /#3 « photo-neon » appliquée/.test(plugin.lastResult.avatar?.text ?? ""), plugin.lastResult.avatar?.text);
+      // cas minuit : pp prise à 15:05 → change le lendemain à 00:00, pas avant
+      plugin.setSetting("time", "00:00");
+      Date.now = () => at(15, 5, 0, 1);
+      await plugin.rotate({ manual: true });        // → pp1 (index 0), active depuis 15:05
+      const nC = calls.length;
+      Date.now = () => at(23, 59, 0, 1); plugin.check(); await plugin.queue;
+      check("Minuit : rien à 23:59", calls.length === nC && plugin.state.activeIndex === 0);
+      Date.now = () => at(0, 0, 0, 2); plugin.check(); await plugin.queue;
+      check("Minuit : la pp change à 00:00", calls.length > nC && plugin.state.activeIndex === 1, plugin.lastResult.avatar?.text);
+    } catch (e) { check("Scénario changement d'heure", false, e?.stack || String(e)); }
+    Date.now = realNow;
+    clearInterval(plugin.timers.interval); clearTimeout(plugin.timers.timeout);
+    plugin.setSetting("time", "00:00");
+    clearInterval(plugin.timers.interval); clearTimeout(plugin.timers.timeout);
+    plugin.entries[0].duration = 3;
+    plugin.state.activeIndex = 1;                   // état de départ pour la suite (comme avant ce scénario)
+    plugin.state.activeSinceMs = Date.now();
+    plugin.saveState();
+    await sleep(100);
+
+    // --- 5) couleurs manuelles : la pp1 garde mon choix, les autres restent auto
+    setValue(qa("#panel .pr-entry input[type=color]")[0], "#010203");
+    check("Couleur principale de pp1 forcée à #010203 (auto = false)", plugin.entries[0].avatar.colors.primary === "#010203" && plugin.entries[0].avatar.colors.auto === false);
+    check("Les autres pps restent auto", plugin.entries[1].avatar.colors.auto === true);
+    const t5b = calls.length;
+    plugin.state.activeIndex = 2; plugin.rotate({ manual: true });
+    await until(() => plugin.state.activeIndex === 0 && plugin.lastResult.avatar?.text?.includes("#1"), 8000); await sleep(200);
+    check("Rotation vers pp1 → la bio reçoit la couleur manuelle", colorsOf(lastBioPatch(calls.slice(t5b)))[0] === "010203", lastBioPatch(calls.slice(t5b)));
+    btn("Auto").click();
+    check("« Auto » recalcule la couleur depuis la pp", await until(() => plugin.entries[0].avatar.colors.auto === true && plugin.entries[0].avatar.colors.primary !== "#010203"), plugin.entries[0].avatar.colors.primary);
+
+    // --- 6) par défaut (envoi direct activé), les boutons/champs « lien Imgur » sont cachés
+    check("Envoi direct activé → aucun bouton ni champ « lien Imgur » affiché", qa("#panel button[title^=\"Colle le lien Imgur d'une bannière\"]").length === 0 && qa("#panel .pr-linkbox").length === 0, `btns=${qa("#panel button[title^=\"Colle le lien Imgur d'une bannière\"]").length} boxes=${qa("#panel .pr-linkbox").length}`);
+    // en mode secours (envoi direct désactivé, pas de Client-ID) → liens Imgur disponibles
+    plugin.setSetting("directUpload", false);
+    await until(() => q("#panel .pr-entry button[title^=\"Colle le lien Imgur d'une bannière\"]") !== null, 5000);
+    window.__clipboard = null; // le presse-papiers ne contient pas un lien → le bouton 🔗 ouvre le champ
+    q("#panel .pr-entry button[title^=\"Colle le lien Imgur d'une bannière\"]").click();
+    await until(() => q("#panel .pr-links input") !== null);
+    // lien invalide → message, rien d'enregistré, rien écrit dans la bio
+    const nBio6 = calls.filter(c => urlOf(c) === "/users/@me/profile" && c.method === "PATCH").length;
+    setValue(q("#panel .pr-links input"), "https://example.com/pas-imgur.png");
+    btn("OK bannière").click();
+    await until(() => qa("#panel .pr-status.pr-err").some(e => /non reconnu/.test(e.textContent)), 8000);
+    check("Lien non-Imgur refusé avec un message (bio intacte)", plugin.entries[0].banner === null && qa("#panel .pr-status.pr-err").some(e => /non reconnu/.test(e.textContent)) && calls.filter(c => urlOf(c) === "/users/@me/profile" && c.method === "PATCH").length === nBio6);
+    window.__expectedErrorCount += 1; // l'erreur console de ce lien invalide est attendue
+    setValue(q("#panel .pr-links input"), "https://i.imgur.com/bYGGXnq.png");
+    btn("OK bannière").click();
+    check("Bannière de pp1 = lien Imgur (hash extrait)", await until(() => plugin.entries[0].banner?.hash === "bYGGXnq"), JSON.stringify(plugin.entries[0].banner));
+    check("« OK bannière » écrit le 3y3 B{hash} dans la bio TOUT DE SUITE", await until(() => bannerOf(lastBioPatch(calls)) === "bYGGXnq" && /Bannière bYGGXnq écrite dans ta bio \(3y3\) ✔/.test(qa("#panel .pr-status.pr-ok").map(e => e.textContent).join(" | ")), 8000), lastBioPatch(calls) + " | " + qa("#panel .pr-status.pr-ok").map(e => e.textContent).join(" | "));
+    check("Vignette de la bannière = URL Imgur affichée par YABDP", await until(() => q("#panel .pr-entry img.pr-thumb.banner")?.src === "https://i.imgur.com/bYGGXnq.gif"), q("#panel .pr-entry img.pr-thumb.banner")?.src);
+    const openLinkField = async () => { q("#panel .pr-entry button[title^=\"Colle le lien Imgur d'une bannière\"]").click(); await until(() => q("#panel .pr-links input") !== null, 5000); };
+    check("Après un « OK bannière » réussi, le champ se referme", await until(() => q("#panel .pr-links") === null, 5000));
+    // autre forme d'URL acceptée (page Imgur sans extension)
+    await openLinkField();
+    setValue(q("#panel .pr-links input"), "https://imgur.com/Zz9Yy8X");
+    btn("OK bannière").click();
+    check("Forme https://imgur.com/<hash> acceptée", await until(() => plugin.entries[0].banner?.hash === "Zz9Yy8X"), plugin.entries[0].banner?.hash);
+    await openLinkField();
+    setValue(q("#panel .pr-links input"), "https://i.imgur.com/bYGGXnq.png");
+    btn("OK bannière").click();
+    await until(() => plugin.entries[0].banner?.hash === "bYGGXnq");
+    // lien de PUBLICATION Imgur (« New post » → Copier le lien) : résolu tout seul en image
+    await openLinkField();
+    const tAlb = calls.length;
+    setValue(q("#panel .pr-links input"), "https://imgur.com/a/R4dvMfB");
+    btn("OK bannière").click();
+    check("Lien de publication Imgur (imgur.com/a/…) → image trouvée automatiquement, bannière écrite", await until(() => plugin.entries[0].banner?.hash === "XCn5CK3h" && bannerOf(lastBioPatch(calls.slice(tAlb))) === "XCn5CK3h" && /Bannière XCn5CK3h écrite dans ta bio/.test(qa("#panel .pr-status.pr-ok").map(e => e.textContent).join(" | ")), 8000), `${plugin.entries[0].banner?.hash} | ${lastBioPatch(calls.slice(tAlb))} | ${calls.slice(tAlb).map(c => c.url).join(",")} | ${qa("#panel .pr-status").map(e => e.textContent).join(" / ").slice(0, 400)}`);
+    await openLinkField();
+    setValue(q("#panel .pr-links input"), "https://i.imgur.com/bYGGXnq.png");
+    btn("OK bannière").click();
+    await until(() => plugin.entries[0].banner?.hash === "bYGGXnq" && bannerOf(lastBioPatch(calls)) === "bYGGXnq");
+
+    // --- 7) bannière GLOBALE par lien (boîte de la section) → pp1 a déjà sa propre bannière, donc la bio garde bYGGXnq
+    const nGlob = calls.length;
+    setValue(qa("#panel .pr-linkbox textarea").at(-1), "https://i.imgur.com/Zz9Yy8X.jpg");
+    await until(() => btn("Bannière globale (lien)") && !btn("Bannière globale (lien)").disabled);
+    btn("Bannière globale (lien)").click();
+    check("Bannière globale ajoutée par lien", await until(() => plugin.globalBanner?.kind === "imgur" && plugin.globalBanner.hash === "Zz9Yy8X", 8000), JSON.stringify(plugin.globalBanner));
+    await sleep(300);
+    check("Bannière globale n'écrase pas la bannière propre de la pp active", !calls.slice(nGlob).some(c => urlOf(c) === "/users/@me/profile" && c.method === "PATCH") && bannerOf(lastBioPatch(calls)) === "bYGGXnq", lastBioPatch(calls));
+    await sleep(600);
+
+    // --- 8) rotation : pp2 (sans bannière propre) → bannière globale ; pp1 → sa bannière
+    const t2 = calls.length;
+    plugin.state.activeIndex = 0; plugin.rotate({ manual: true }); await sleep(1200);
+    check("pp2 → bio avec bannière GLOBALE", plugin.state.activeIndex === 1 && bannerOf(bioPatch(calls.slice(t2))) === "Zz9Yy8X", bioPatch(calls.slice(t2)));
+    const t3 = calls.length;
+    plugin.rotate({ manual: true }); await sleep(1200);
+    check("pp3 → bannière GLOBALE (pas de bannière propre)", plugin.state.activeIndex === 2 && bannerOf(bioPatch(calls.slice(t3))) === "Zz9Yy8X");
+    const t4 = calls.length;
+    plugin.rotate({ manual: true }); await sleep(1200);
+    check("pp1 → bannière PROPRE (B{bYGGXnq})", plugin.state.activeIndex === 0 && bannerOf(bioPatch(calls.slice(t4))) === "bYGGXnq", bioPatch(calls.slice(t4)));
+    check("Toast : « pp, couleurs, bannière »", /#1 « photo-avatar » appliquée \(pp, couleurs, bannière\)/.test(toasts.at(-1)?.msg ?? ""), toasts.at(-1)?.msg);
+
+    // --- 9) couleurs DEPUIS la bannière (téléchargement Imgur + extraction)
+    await openTab("Réglages");
+    const sel = () => qa("#panel select"); // ordre : ordre pps, taille, source couleurs, style, mode bannière
+    sel()[2].value = "banner"; sel()[2].dispatchEvent(new Event("change", { bubbles: true }));
+    await until(() => plugin.settings.colorSource === "banner");
+    plugin.state.activeIndex = 2; // pp3 → la suivante est pp1, qui a sa bannière propre (bYGGXnq)
+    const t5 = calls.length; plugin.rotate({ manual: true }); await sleep(2500);
+    const bc = plugin.entries[0].banner.colors;
+    check("Couleurs extraites de la bannière Imgur (téléchargée depuis i.imgur.com)", !!bc && colorsOf(bioPatch(calls.slice(t5))).join(",") === `${bc.primary.slice(1)},${bc.accent.slice(1)}` && calls.slice(t5).some(c => String(c.url).startsWith("https://i.imgur.com/bYGGXnq")) && plugin.state.activeIndex === 0, `bannière=${JSON.stringify(bc)} bio=${bioPatch(calls.slice(t5))}`);
+    sel()[2].value = "avatar"; sel()[2].dispatchEvent(new Event("change", { bubbles: true }));
+    await until(() => plugin.settings.colorSource === "avatar");
+    // changement de style → recalcul des couleurs auto
+    sel()[3].value = "dark"; sel()[3].dispatchEvent(new Event("change", { bubbles: true }));
+    await until(() => plugin.settings.colorStyle === "dark" && qa("#panel .pr-status.pr-ok").some(e => /Couleurs recalculées/.test(e.textContent)), 15000);
+    check("Style « Sombre » → couleurs auto recalculées (pps + bannières)", plugin.entries[1].avatar.colors.auto === true && !!plugin.entries[0].banner?.colors && /recalculées/.test(qa("#panel .pr-status.pr-ok").map(e => e.textContent).join(" ")), qa("#panel .pr-status.pr-ok").map(e => e.textContent).join(" "));
+    sel()[3].value = "vibrant"; sel()[3].dispatchEvent(new Event("change", { bubbles: true }));
+    await until(() => plugin.settings.colorStyle === "vibrant");
+
+    // --- 10) mode ROTATION indépendante des bannières
+    sel()[4].value = "rotation"; sel()[4].dispatchEvent(new Event("change", { bubbles: true }));
+    await until(() => plugin.settings.bannerMode === "rotation");
+    await openTab("Mes pps");
+    await until(() => qa("#panel .pr-box-title").some(e => /Bannières en rotation/.test(e.textContent)));
+    check("Mode rotation : section « Bannières en rotation » affichée", qa("#panel .pr-box-title").some(e => /Bannières en rotation \(0\)/.test(e.textContent)) && !qa("#panel .pr-box-title").some(e => /Bannière globale/.test(e.textContent)));
+    const ta = q("#panel .pr-linkbox textarea");
+    setValue(ta, "https://i.imgur.com/AbC1234.png\nhttps://imgur.com/Zz9Yy8X\nhttps://google.com/x");
+    await until(() => btn("Ajouter les liens") && !btn("Ajouter les liens").disabled);
+    const t6 = calls.length;
+    btn("Ajouter les liens").click();
+    check("2 bannières ajoutées par liens (doublon de la globale autorisé, lien externe ignoré)", await until(() => plugin.banners.length === 2, 8000) && plugin.banners.map(b => b.asset.hash).join(",") === "AbC1234,Zz9Yy8X", JSON.stringify(plugin.banners.map(b => b.asset.hash)));
+    check("Avis : 2 bannières ajoutées, 1 lien non reconnu", await until(() => qa("#panel .pr-status").some(e => /2 bannière\(s\) ajoutée\(s\) — 1 lien\(s\) non reconnu\(s\)/.test(e.textContent)), 5000), qa("#panel .pr-status").map(e => e.textContent).join(" | "));
+    check("Aucune bannière active → la 1re ajoutée est appliquée TOUT DE SUITE (bio = B{AbC1234}, couleurs conservées)", await until(() => plugin.state.banner.activeIndex === 0 && bannerOf(bioPatch(calls.slice(t6))) === "AbC1234", 8000) && colorsOf(bioPatch(calls.slice(t6))).length === 2, bioPatch(calls.slice(t6)));
+    await until(() => qa("#panel .pr-dur input").length === 5); // 3 pps + 2 bannières rendues
+    setValue(qa("#panel .pr-dur input").at(-2), "2"); // 1re bannière : 2 jours
+    check("Durée bannière 1 = 2 jours", plugin.banners[0].duration === 2 && plugin.entries[1].duration === 1, `banner=${plugin.banners[0].duration} pp2=${plugin.entries[1].duration}`);
+    // fichier sans Client-ID → ignorée proprement
+    const bannerZone = qa("#panel .pr-drop").at(-1);
+    plugin.setSetting("directUpload", false); // pour ce scénario : pas d'envoi possible sans Client-ID
+    dropFiles(bannerZone, [await dataUrlToFile(fx("banner.jpg"))]);
+    check("Bannière fichier : recadrage proposé (bandeau)", await until(() => q("#panel .pr-crop-frame.banner") !== null && q("#panel .pr-crop-frame.banner img") !== null && !!btn("Haut") && !!btn("Bas"), 8000));
+    btn("Sans recadrer").click();
+    check("Bannière fichier ajoutée à la rotation (sans Client-ID : pas encore de hash)", await until(() => plugin.banners.length === 3 && plugin.banners[2].asset.kind === "file" && !plugin.banners[2].asset.hash));
+    const t6b = calls.length;
+    btn("Appliquer la bannière suivante maintenant").click(); await sleep(1500);
+    check("Bannière suivante → bio = B{Zz9Yy8X}, couleurs CONSERVÉES", plugin.state.banner.activeIndex === 1 && bannerOf(lastBioPatch(calls.slice(t6b))) === "Zz9Yy8X" && colorsOf(lastBioPatch(calls.slice(t6b))).length === 2, lastBioPatch(calls.slice(t6b)));
+    const t7 = calls.length;
+    plugin.rotate({ manual: true }); await sleep(1500);
+    check("Rotation pp en mode rotation : bannière de la bio INCHANGÉE, couleurs mises à jour", bannerOf(lastBioPatch(calls.slice(t7))) === "Zz9Yy8X" && /pp, couleurs/.test(toasts.at(-1)?.msg ?? "") && !/bannière/.test(toasts.at(-1)?.msg ?? ""), toasts.at(-1)?.msg + " | " + lastBioPatch(calls.slice(t7)));
+    const t8 = calls.length;
+    btn("Appliquer la bannière suivante maintenant").click(); await sleep(1500);
+    check("Bannière fichier sans hash → ignorée sans toucher à la bio", plugin.state.banner.activeIndex === 2 && calls.slice(t8).every(c => urlOf(c) !== "/users/@me/profile" || c.method !== "PATCH") && /ignorée/.test(toasts.at(-1)?.msg ?? ""), toasts.at(-1)?.msg);
+    check("Statut bannière affiché", /bannière #3 « banner » active/.test(status()), status());
+    // les deux pistes ne se marchent pas dessus : check() déclenche les deux l'une après l'autre
+    // (un Client-ID est maintenant renseigné → la bannière « fichier » peut enfin être envoyée)
+    await openTab("Réglages");
+    setValue(q("#panel input[type=text]"), "testclientid123"); q("#panel input[type=text]").dispatchEvent(new Event("focusout", { bubbles: true }));
+    await until(() => plugin.settings.imgurClientId === "testclientid123");
+    plugin.state.banner.activeIndex = 1; sinceAgo(plugin.state.banner, 1); // bannière 2 (1 jour) → due
+    plugin.state.activeIndex = 1; sinceAgo(plugin.state, 1);             // pp2 (1 jour) → due
+    const t10 = calls.length; plugin.check();
+    await until(() => calls.slice(t10).filter(c => urlOf(c) === "/users/@me/profile" && c.method === "PATCH").length >= 2, 20000); await sleep(500);
+    const c10 = calls.slice(t10);
+    const lastBio = lastBioPatch(c10);
+    check("check() : les deux pistes tournent (fichier envoyé sur Imgur avec le Client-ID), bio cohérente", c10.filter(c => urlOf(c) === "/users/@me/profile" && c.method === "PATCH").length === 2 && c10.some(c => String(c.url).startsWith("https://api.imgur.com/3/image")) && plugin.banners[2].asset.hash === "UpL0ad1" && bannerOf(lastBio) === "UpL0ad1" && colorsOf(lastBio).length === 2 && plugin.state.activeIndex === 2 && plugin.state.banner.activeIndex === 2, lastBio);
+    check("Un seul changement d'avatar par passage", c10.filter(isAvPatch).length === 1);
+    const imgurCall = c10.find(c => String(c.url).startsWith("https://api.imgur.com/3/image"));
+    check("Imgur : upload avec Authorization Client-ID + base64", imgurCall?.headers?.Authorization === "Client-ID testclientid123" && JSON.parse(imgurCall.body).type === "base64", JSON.stringify(imgurCall?.headers));
+
+    // --- 11) mode « pas de bannière » → payload retiré de la bio
+    sel()[4].value = "none"; sel()[4].dispatchEvent(new Event("change", { bubbles: true }));
+    await until(() => plugin.settings.bannerMode === "none");
+    const t11 = calls.length; plugin.rotate({ manual: true }); await sleep(1200);
+    check("Mode « aucune bannière » → B{} retiré de la bio, couleurs conservées", bannerOf(bioPatch(calls.slice(t11))) === null && colorsOf(bioPatch(calls.slice(t11))).length === 2 && /bannière retirée/.test(toasts.at(-1)?.msg ?? ""), bioPatch(calls.slice(t11)) + " | " + toasts.at(-1)?.msg);
+
+    // --- 12) réordonner / supprimer (pp active supprimée → repart du premier)
+    await openTab("Mes pps");
+    qa("#panel button[title='Descendre']")[0].click();
+    check("▼ descend l'entrée", plugin.entries[0].name === "photo-cat" && plugin.entries[1].name === "photo-avatar" && await until(() => qa("#panel .pr-entry")[0]?.textContent.includes("photo-cat")), plugin.entries.map(e => e.name).join(","));
+    plugin.state.activeIndex = 0;
+    const nPatchBefore = calls.filter(c => urlOf(c) === "/users/@me" && c.method === "PATCH").length;
+    [...document.querySelectorAll("#panel button")].find(b => b.title === "Supprimer cette pp").click();
+    const delOk = await until(() => plugin.entries.length === 2 && plugin.state.activeIndex === null, 6000);
+    check("✕ supprime l'entrée active → index remis à zéro", delOk, `index=${plugin.state.activeIndex} entries=${plugin.entries.map(e => e.name).join(",")} results=${JSON.stringify([plugin.lastResult.avatar?.text, plugin.lastResult.banner?.text])} toasts=${JSON.stringify(toasts.slice(-2).map(t => t.msg))} patchSince=${calls.filter(c => urlOf(c) === "/users/@me" && c.method === "PATCH").length - nPatchBefore}`);
+
+    // --- 13) erreur API remontée en toast (pas de crash)
+    plugin.state.activeIndex = null; plugin.state.activeSinceMs = null;
+    window.__failApi = true; plugin.check();
+    await until(() => plugin.lastResult.avatar && plugin.lastResult.avatar.ok === false, 10000);
+    check("Erreur API → toast d'erreur + plugin toujours utilisable", toasts.some(t => t.type === "error") && !plugin.rotating, plugin.lastResult.avatar?.text);
+    window.__failApi = false;
+    window.__expectedErrorCount += 1;
+    const nFail = calls.length; plugin.check(); await plugin.queue; await sleep(200);
+    check("Échec : pas de nouvel essai avant la fin du délai (backoff)", calls.length === nFail && plugin.state.nextAttemptAt > Date.now() && /nouvel essai automatique dans 5 min/.test(toasts.at(-1)?.msg ?? ""), `${new Date(plugin.state.nextAttemptAt).toLocaleTimeString()} | ${toasts.at(-1)?.msg}`);
+    check("stripPayloads sur la bio simulée → texte intact", Plugin.Core.stripPayloads(db.bio, ["colors", "banner"]) === "Ma bio actuelle", Plugin.Core.stripPayloads(db.bio, ["colors", "banner"]));
+    // --- 14) Diagnostic
+    await openTab("Outils & Bio");
+    btn("Diagnostic").click();
+    const diagOk = await until(() => (q("#panel .pr-diag")?.textContent ?? "").includes("Avatar selon Discord"), 15000);
+    const diagText = q("#panel .pr-diag")?.textContent ?? "";
+    check("Diagnostic : rapport affiché (API, écriture acceptée, avatar Discord vs client, bio)", diagOk && /lecture ✔/.test(diagText) && /Écriture \(ta bio réécrite à l'identique, texte protégé\) : acceptée par Discord ✔/.test(diagText) && /Avatar en cache dans ton client : av\d+… — identique ✔/.test(diagText) && /couleurs 3y3 présentes ✔/.test(diagText) && /X-Super-Properties : .{5,}/.test(diagText), diagText.replace(/\n/g, " | ").slice(0, 500));
+    // --- 15) Diagnostic au démarrage : chaque moyen de parler à Discord, réponses brutes conservées
+    await Promise.race([plugin.runStartupDiagnostic(), sleep(25000)]);
+    const rep = dataStore["ProfileRotator.diag"];
+    const tName = n => rep.tests.find(t => t.name.startsWith(n)) ?? {};
+    check("Diag démarrage : sans X-Super-Properties → refusé (comme le vrai Discord)", tName("BdApi.Net.fetch, sans").ok === false && tName("BdApi.Net.fetch, sans").status === 400, JSON.stringify(tName("BdApi.Net.fetch, sans")).slice(0, 200));
+    check("Diag démarrage : avec X-Super-Properties → accepté", tName("BdApi.Net.fetch, avec").ok === true && tName("BdApi.Net.fetch, avec").status === 200, JSON.stringify(tName("BdApi.Net.fetch, avec")).slice(0, 200));
+    check("Diag démarrage : rapport complet conservé (sans le token)", rep.working.length >= 1 && rep.info.token.found === (MODE === "fetch") && !JSON.stringify(rep).includes("fake-token") && typeof rep.info.superProps.decoded === "object", `working=${rep.working.join(" | ")} token=${JSON.stringify(rep.info.token)}`);
+    if (MODE === "http") check("Diag démarrage : module interne trouvé via del et validé", tName("module HTTP interne").ok === true && tName("module HTTP interne").keys?.includes("del"), JSON.stringify(tName("module HTTP interne")).slice(0, 200));
+
+    // --- 16) stock de pps : ▶ Utiliser, presse-papiers, OK pp 3y3, mode manuel
+    await plugin.queue; await sleep(1200); // laisse finir la rotation déclenchée par le diagnostic
+    await openTab("Réglages");
+    sel()[4].value = "paired"; sel()[4].dispatchEvent(new Event("change", { bubbles: true }));
+    await until(() => plugin.settings.bannerMode === "paired");
+    await openTab("Mes pps");
+    const useBtns = () => qa("#panel button[title^='Utiliser cette pp maintenant']");
+    const nUse = calls.filter(c => urlOf(c) === "/users/@me" && c.method === "PATCH" && bodyOf(c)?.avatar).length;
+    const nUseAll = calls.length;
+    // Ta fiche en cache : encore la pp d'avant (le client garde ta fiche d'une session à l'autre), et son
+    // re-téléchargement ne ramène rien de neuf → le plugin doit corriger ce cache lui-même.
+    const STALE = { userId: "1", bio: "Ma bio actuelle " + Core.encode3y3("[#010203,#040506]"), accentColor: 0x010203, themeColors: [0x010203, 0x040506], premiumType: 0 };
+    window.__clientProfile = { ...STALE }; window.__fetchStale = true;
+    const nFetch = window.__profileFetches.length, nChg = window.__profileChanges;
+    useBtns()[1].click();
+    check("▶ Utiliser applique la pp de ton choix (n°2) : pp + bannière + couleurs", await until(() => plugin.state.activeIndex === 1 && calls.filter(c => urlOf(c) === "/users/@me" && c.method === "PATCH" && bodyOf(c)?.avatar).length === nUse + 1, 8000) && /#2 « photo-neon » appliquée/.test(plugin.lastResult.avatar?.text ?? ""), plugin.lastResult.avatar?.text);
+    check("Couleur de bannière (accent_color) envoyée aussi sur PATCH /users/@me", calls.slice(nUseAll).some(c => urlOf(c) === "/users/@me" && c.method === "PATCH" && typeof bodyOf(c)?.accent_color === "number"), `${calls.slice(nUseAll).filter(c => urlOf(c) === "/users/@me" && c.method === "PATCH").length} PATCH /users/@me`);
+    const shownByClient = () => UserProfileStore.getUserProfile()?.themeColors?.map(c => "#" + c.toString(16).padStart(6, "0")).join("/") ?? null; // ce que YABDP4Nitro fait afficher (recalculé depuis la bio en cache)
+    const lastTrace = (label, event) => (dataStore["ProfileRotator.trace"] || []).filter(t => t.label === label && t.event === event).at(-1);
+    {
+      const cNew = plugin.entries[1].avatar.colors, cp = window.__clientProfile ?? {};
+      check("Ta fiche affiche tout de suite la couleur de la NOUVELLE pp : cache du client corrigé (bio, couleur de bannière, thème)", reveal(cp.bio ?? "").includes(`[#${cNew.primary.slice(1)},#${cNew.accent.slice(1)}]`) && !reveal(cp.bio ?? "").includes("010203") && cp.accentColor === Core.hexToInt(cNew.primary) && shownByClient() === `${cNew.primary}/${cNew.accent}`, `bio=${reveal(cp.bio ?? "")} accent=${cp.accentColor} affiché=${shownByClient()}`);
+      check("… l'interface est prévenue de relire ta fiche, et la fiche re-téléchargée comme à l'ouverture de ton profil", window.__profileChanges > nChg && (MODE === "http" ? window.__profileFetches.length === nFetch + 1 : window.__profileFetches.length === nFetch && /fonction introuvable/.test(lastTrace("cache", "profil")?.extra ?? "")), `notifications=${window.__profileChanges - nChg} téléchargements=${window.__profileFetches.length - nFetch} trace=${lastTrace("cache", "profil")?.extra}`);
+    }
+    // Re-téléchargement en échec (panne, limite d'appels) → la fiche en cache est quand même corrigée, sans erreur
+    window.__fetchStale = false; window.__fetchFails = true; window.__clientProfile = { ...STALE };
+    const nChg2 = window.__profileChanges, tClick2 = Date.now();
+    useBtns()[1].click(); // la même pp qu'avant : l'état attendu par la suite du banc ne bouge pas
+    await until(() => plugin.state.activeIndex === 1 && plugin.lastResult.avatar?.at >= tClick2, 8000);
+    check("Re-téléchargement de la fiche en échec → ta fiche en cache est quand même corrigée, sans erreur", plugin.lastResult.avatar?.ok === true && shownByClient() === `${plugin.entries[1].avatar.colors.primary}/${plugin.entries[1].avatar.colors.accent}` && window.__clientProfile?.accentColor === Core.hexToInt(plugin.entries[1].avatar.colors.primary) && window.__profileChanges > nChg2, `${plugin.lastResult.avatar?.text} | affiché=${shownByClient()} | ${lastTrace("cache", "profil")?.extra}`);
+    window.__fetchFails = false;
+    // Au démarrage : le client affichait la fiche d'une précédente session → resynchronisée sur ce que Discord a vraiment
+    window.__clientProfile = { userId: "1", bio: "ancienne version gardée d'une session à l'autre" };
+    const nFetch3 = window.__profileFetches.length, nPatch3 = calls.filter(c => c.method === "PATCH").length;
+    const rs = await resyncClientProfile();
+    check("Au démarrage : ta fiche en cache est resynchronisée sur ce que Discord a vraiment (1 lecture, aucune écriture)", rs.refreshed === (MODE === "http") && (MODE !== "http" || window.__profileFetches.length === nFetch3 + 1) && calls.filter(c => c.method === "PATCH").length === nPatch3 && reveal(window.__clientProfile?.bio ?? "").startsWith("Ma bio actuelle ") && /avant : bio sans couleurs/.test(lastTrace("cache", "démarrage")?.extra ?? ""), `${JSON.stringify(rs)} | bio=${reveal(window.__clientProfile?.bio ?? "")} | ${lastTrace("cache", "démarrage")?.extra}`);
+    if (!reveal(window.__clientProfile?.bio ?? "").startsWith("Ma bio actuelle ")) window.__clientProfile = { userId: "1", bio: db.bio }; // ce test seul ne doit pas polluer la suite
+    // La photo de diagnostic (Outils & Bio) doit être complète : aucune erreur interne cachée dans un champ
+    const snap = await plugin.snapshot();
+    check("Photo de diagnostic : complète (pp Discord, pp du client, cache de ta fiche, moyens de prévenir le client)", typeof snap.avatar?.server === "string" && Array.isArray(snap.avatar?.displayed) && snap.client?.fetchProfile === (MODE === "http") && snap.client.dispatcher === (MODE === "http") && !!snap.profileCache && Array.isArray(snap.profileCache.colors) && typeof snap.bio?.textLength === "number" && !snap.avatar.error && !snap.bio.error && !snap.status.error, JSON.stringify({ avatar: snap.avatar, client: snap.client, profileCache: snap.profileCache, bioError: snap.bio?.error, statusError: snap.status?.error }).slice(0, 400));
+    const prevCid = plugin.settings.imgurClientId;
+    plugin.setSetting("imgurClientId", ""); // mode secours pour tester 🔗 Bannière + presse-papiers
+    await until(() => qa("#panel button[title^=\"Colle le lien Imgur d'une bannière\"]").length >= 2, 5000);
+    window.__clipboard = "https://i.imgur.com/bYGGXnq.png";
+    const nClip = calls.length;
+    qa("#panel button[title^=\"Colle le lien Imgur d'une bannière\"]")[1].click();
+    check("🔗 Bannière lit le presse-papiers : rattachée à la pp ET écrite dans la bio", await until(() => plugin.entries[1].banner?.hash === "bYGGXnq" && bannerOf(lastBioPatch(calls.slice(nClip))) === "bYGGXnq", 8000) && q("#panel .pr-links") === null, `${plugin.entries[1].banner?.hash} | ${lastBioPatch(calls.slice(nClip))}`);
+    // Le PATCH précède la relecture du profil et le déverrouillage des boutons.
+    await until(() => !q('#panel button[title^="Colle le lien Imgur"]').disabled);
+    window.__clipboard = "pas un lien";
+    qa("#panel button[title^=\"Colle le lien Imgur d'une bannière\"]")[0].click();
+    check("Presse-papiers sans lien Imgur → le champ de saisie s'ouvre", await until(() => q("#panel .pr-links input") !== null, 5000));
+    // presse-papiers qui ne répond JAMAIS (comme chez certains clients) → délai max, puis le champ s'ouvre, rien ne reste grisé
+    window.__clipboardHang = true;
+    qa("#panel button[title^=\"Colle le lien Imgur d'une bannière\"]")[0].click(); // ferme le champ (toggle)
+    check("Re-clic sur 🔗 Bannière ferme le champ", await until(() => q("#panel .pr-links") === null, 3000));
+    qa("#panel button[title^=\"Colle le lien Imgur d'une bannière\"]")[0].click(); // le presse-papiers bloque…
+    check("Presse-papiers qui ne répond jamais → délai max puis champ ouvert, l'interface ne reste pas grisée", await until(() => q("#panel .pr-links input") !== null && !btn("Appliquer la pp suivante maintenant").disabled, 12000), `champ=${!!q("#panel .pr-links input")} applyDisabled=${btn("Appliquer la pp suivante maintenant")?.disabled}`);
+    window.__clipboardHang = false;
+    plugin.setSetting("imgurClientId", prevCid);
+    await openTab("Réglages");
+    qa("#panel input[type=checkbox]")[2].click();
+    await until(() => plugin.settings.avatar3y3 === true);
+    await openTab("Mes pps");
+    await until(() => qa("#panel button[title^=\"Colle le lien Imgur du GIF\"]").length === 2);
+    window.__clipboard = "https://i.imgur.com/AbC1234.gifv";
+    const nSt = calls.length;
+    qa("#panel button[title^=\"Colle le lien Imgur du GIF\"]")[1].click(); // pp n°2 = active
+    check("🔗 GIF pp (pp active) : pp 3y3 écrite dans le statut TOUT DE SUITE (P{hash})", await until(() => plugin.entries[1].avatarHash === "AbC1234" && calls.slice(nSt).some(c => urlOf(c) === "/users/@me/settings" && c.method === "PATCH" && reveal(bodyOf(c).custom_status?.text ?? "").endsWith("P{AbC1234}")), 8000), `hash=${plugin.entries[1].avatarHash} | ${toasts.at(-1)?.msg}`);
+    const nStInact = calls.length;
+    qa("#panel button[title^=\"Colle le lien Imgur du GIF\"]")[0].click(); // pp n°1 = inactive
+    check("🔗 GIF pp (pp inactive) : rattachée sans toucher au statut actif", await until(() => plugin.entries[0].avatarHash === "AbC1234" && /quand cette pp sera active/.test(qa("#panel .pr-status.pr-ok").map(e => e.textContent).join(" | ")), 8000) && !calls.slice(nStInact).some(c => urlOf(c) === "/users/@me/settings" && c.method === "PATCH"), `hash=${plugin.entries[0].avatarHash}`);
+    await openTab("Réglages");
+    qa("#panel input[type=checkbox]")[2].click();
+    await until(() => plugin.settings.avatar3y3 === false);
+    check("Désactiver pp 3y3 retire les caractères invisibles P{...} du statut", await until(() => !reveal(db.status).includes("P{"), 6000), reveal(db.status));
+    qa("#panel input[type=checkbox]")[0].click();
+    await until(() => plugin.settings.enabled === false && /Mode manuel/.test(trackLine()), 5000);
+    await openTab("Mes pps");
+    check("Mode manuel : ligne d'état affichée", /Mode manuel — pp active : #2 « photo-neon »/.test(trackLine()), trackLine());
+    sinceAgo(plugin.state, 9); const nM = calls.length; plugin.check(); await plugin.queue; await sleep(300);
+    check("Mode manuel : rien ne change tout seul, même durée dépassée", calls.length === nM && plugin.state.activeIndex === 1);
+    useBtns()[0].click();
+    check("Mode manuel : ▶ Utiliser applique la pp choisie", await until(() => plugin.state.activeIndex === 0 && /#1 « photo-avatar » appliquée/.test(plugin.lastResult.avatar?.text ?? ""), 8000), plugin.lastResult.avatar?.text);
+    await openTab("Réglages");
+    qa("#panel input[type=checkbox]")[0].click();
+    await until(() => plugin.settings.enabled === true);
+    window.__clipboard = null;
+
+    // --- 17) protection de ta bio : jamais raccourcie, sauvegardée, restaurée
+    const storeBackup = () => dataStore["ProfileRotator.bioBackup"];
+    check("Texte de la bio sauvegardé dès le premier changement", storeBackup()?.text === "Ma bio actuelle", JSON.stringify(storeBackup()));
+    await openTab("Outils & Bio");
+    check("Bouton « Restaurer ma bio » proposé", await until(() => !!btn("Restaurer ma bio") && !!btn("Oublier la sauvegarde"), 5000));
+    // Discord renvoie une bio vide alors que ton client affiche encore ton texte → le texte est conservé
+    // (et, comme annoncé, « les couleurs déjà présentes sont conservées » : celles de la bio que ton client garde)
+    window.__apiBioEmpty = true;
+    const keptColors = colorsOf(reveal(window.__clientProfile?.bio ?? ""));
+    const tB1 = calls.length; await plugin.publishBanner(plugin.entries[0]);
+    const w1 = lastBioPatch(calls.slice(tB1)) ?? "";
+    check("Bio vide côté Discord mais affichée par ton client → ton texte est conservé", /^Ma bio actuelle(?: \[#(?<p>[0-9a-f]{6}),#(?<a>[0-9a-f]{6})\])? B\{bYGGXnq\}$/.test(w1) && JSON.stringify(colorsOf(w1)) === JSON.stringify(keptColors), `${w1} | cache du client : ${keptColors}`);
+    window.__apiBioEmpty = false;
+    // bio perdue partout (Discord ET cache du client) → restaurée depuis la sauvegarde
+    window.__clientProfile = null; db.bio = "";
+    const tB2 = calls.length; await plugin.publishBanner(plugin.entries[0]);
+    check("Bio perdue partout → texte restauré depuis la sauvegarde", /^Ma bio actuelle B\{bYGGXnq\}$/.test(lastBioPatch(calls.slice(tB2)) ?? ""), lastBioPatch(calls.slice(tB2)));
+    // rotation avec une bio uniquement 3y3 côté Discord mais du texte dans le client → texte conservé
+    db.bio = ""; window.__clientProfile = { bio: "Ma bio actuelle" };
+    const tB3 = calls.length; plugin.rotate({ manual: true }); await sleep(1500);
+    check("Rotation : bio 3y3-only côté Discord → texte du client conservé + couleurs", /^Ma bio actuelle \[#/.test(lastBioPatch(calls.slice(tB3)) ?? ""), lastBioPatch(calls.slice(tB3)));
+    // Discord perd l'écriture → le plugin le signale au lieu de croire que tout va bien
+    window.__apiLoseBio = true; window.__clientProfile = null;
+    let refused = null;
+    try { await plugin.restoreBio(); } catch (e) { refused = e.message; }
+    check("Discord perd l'écriture → erreur explicite + sauvegarde intacte", /n'a pas été conservée par Discord/.test(refused ?? "") && storeBackup()?.text === "Ma bio actuelle", refused);
+    window.__apiLoseBio = false; db.bio = "Ma bio actuelle " + Plugin.Core.encode3y3("[#112233,#445566]"); window.__clientProfile = { bio: "Ma bio actuelle" };
+    // « Restaurer ma bio » depuis le panneau
+    const tB4 = calls.length; btn("Restaurer ma bio").click();
+    check("« Restaurer ma bio » réécrit ton texte avec les payloads conservés", await until(() => lastBioPatch(calls.slice(tB4)) === "Ma bio actuelle [#112233,#445566]" && /Ta bio a été réécrite avec ton texte sauvegardé/.test(qa("#panel .pr-status.pr-ok").map(e => e.textContent).join(" | ")), 8000), lastBioPatch(calls.slice(tB4)) + " | " + qa("#panel .pr-status.pr-ok").map(e => e.textContent).join(" | "));
+    // bannière en FICHIER sans lien Imgur (et sans Client-ID) : message explicite, avertissement sur la pp, raccourci imgur.com
+    await openTab("Réglages");
+    setValue(q("#panel input[type=text]"), ""); q("#panel input[type=text]").dispatchEvent(new Event("focusout", { bubbles: true }));
+    await until(() => plugin.settings.imgurClientId === "");
+    await openTab("Mes pps");
+    setFiles(qa("#panel .pr-entry input[type=file]")[1], [await dataUrlToFile(fx("banner.jpg"))]);
+    await until(() => q("#panel .pr-crop-frame.banner img") !== null, 8000);
+    btn("Sans recadrer").click();
+    check("Bannière en fichier : message explicite + avertissement sur la pp + bouton « Ouvrir imgur.com »", await until(() => /ne s'affichera pas/.test(qa("#panel .pr-status.pr-err").map(e => e.textContent).join(" | ")) && /ne peut pas s'afficher/.test(qa("#panel .pr-entry .pr-err").map(e => e.textContent).join(" | ")), 8000) && !!btn("Ouvrir imgur.com"), (qa("#panel .pr-status.pr-err").map(e => e.textContent).join(" | ") + " // " + qa("#panel .pr-entry .pr-err").map(e => e.textContent).join(" | ")).slice(0, 300));
+    // --- 18) ENVOI DIRECT sur Imgur (sans Client-ID personnel) + recadrage d'une bannière ajoutée en fichier
+    await openTab("Réglages");
+    await until(() => qa("#panel input[type=checkbox]").length >= 6, 5000);
+    qa("#panel input[type=checkbox]")[5]?.click(); // « Envoi direct sur Imgur » (6e interrupteur)
+    await until(() => plugin.settings.directUpload === true, 5000);
+    check("Envoi direct activé depuis le panneau", plugin.settings.directUpload === true, (window.__dbgSwitches || []).join(" | "));
+    await openTab("Mes pps");
+    const nUp = window.__imgurUploads.length, nDel = window.__imgurDeleted.length;
+    setFiles(qa("#panel .pr-entry input[type=file]")[1], [await dataUrlToFile(fx("banner.jpg"))]); // pp n°2
+    check("Bannière en fichier : recadrage proposé avant l'envoi", await until(() => q("#panel .pr-crop-frame.banner img") !== null && /banner/.test(q("#panel .pr-crop .pr-h")?.textContent ?? ""), 8000));
+    setValue(q("#panel .pr-crop input[type=range]"), "2");
+    btn("Bas").click();
+    await sleep(250);
+    check("Zoom ×2 + position « Bas » réglés", q("#panel .pr-crop input[type=range]")?.value === "2", q("#panel .pr-crop input[type=range]")?.value);
+    btn("Valider le recadrage").click();
+    check("Bannière recadrée (750×300) → envoyée sur Imgur → écrite dans la bio", await until(() => plugin.entries[1].banner?.width === 750 && plugin.entries[1].banner?.height === 300 && plugin.entries[1].banner?.hash === "UpL0ad1" && plugin.entries[1].banner?.deletehash === "del123" && bannerOf(lastBioPatch(calls)) === "UpL0ad1" && /Bannière UpL0ad1 envoyée sur Imgur et écrite dans ta bio/.test(qa("#panel .pr-status.pr-ok").map(e => e.textContent).join(" | ")), 10000), `${plugin.entries[1].banner?.width}x${plugin.entries[1].banner?.height} hash=${plugin.entries[1].banner?.hash} | ${lastBioPatch(calls)} | ${qa("#panel .pr-status").map(e => e.textContent).join(" / ").slice(0, 200)}`);
+    check("Envoi direct : identifiant public du site imgur.com utilisé, sans rien coller", JSON.stringify(window.__imgurUploads.slice(nUp)) === JSON.stringify(["Client-ID 546c25a59c58ad7"]), JSON.stringify(window.__imgurUploads.slice(nUp)));
+    qa("#panel button[title^='Retirer la bannière de cette pp']")[1].click(); // pp n°2 (celle dont la bannière vient d'être envoyée)
+    check("Bannière retirée du plugin → image supprimée d'Imgur", await until(() => window.__imgurDeleted.slice(nDel).some(u => u.endsWith("/3/image/del123")) && !plugin.entries.some(e => e.banner?.deletehash === "del123"), 8000), JSON.stringify(window.__imgurDeleted.slice(nDel)));
+    // --- 19) BANNIÈRE GIF ANIMÉE : conservée en GIF (jamais aplatie en PNG) jusqu'à Imgur
+    const nGifCalls = calls.length;
+    const gifBytes = Uint8Array.from(atob("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"), c => c.charCodeAt(0));
+    const gifFile = new File([gifBytes], "anim-banner.gif", { type: "image/gif" });
+    setFiles(qa("#panel .pr-entry input[type=file]")[1], [gifFile]);
+    check("Bannière GIF : bouton « Garder le GIF animé » proposé en principal", await until(() => !!btn("Garder le GIF animé") && !!btn("Recadrer (image fixe)"), 8000));
+    btn("Garder le GIF animé").click();
+    await until(() => plugin.entries[1].banner?.hash === "UpL0ad1" && plugin.entries[1].banner?.animated === true, 10000);
+    const gifUp = calls.slice(nGifCalls).find(c => String(c.url).startsWith("https://api.imgur.com/3/image") && c.method === "POST");
+    const gifPayload = gifUp ? JSON.parse(gifUp.body).image : "";
+    check("Bannière GIF : envoyée en vrai GIF (base64 GIF89a, pas convertie en PNG)", plugin.entries[1].banner?.animated === true && gifPayload.startsWith("R0lGOD"), `animated=${plugin.entries[1].banner?.animated} b64=${gifPayload.slice(0, 12)}`);
+    qa("#panel button[title^='Retirer la bannière de cette pp']")[1].click();
+    await until(() => !plugin.entries[1].banner, 8000);
+    // --- 20) BANNIÈRE SUR UNE PP INACTIVE : envoyée sur Imgur / rattachée, mais NE touche PAS à la bio active
+    const nInactFile = calls.length;
+    setFiles(qa("#panel .pr-entry input[type=file]")[0], [gifFile]); // pp n°1 (inactive ; pp n°2 est active)
+    await until(() => !!btn("Garder le GIF animé"), 8000);
+    btn("Garder le GIF animé").click();
+    check("Bannière fichier sur pp inactive : envoyée sur Imgur sans modifier la bio active", await until(() => plugin.entries[0].banner?.hash === "UpL0ad1" && /quand cette pp sera active/.test(qa("#panel .pr-status.pr-ok").map(e => e.textContent).join(" | ")), 10000) && !calls.slice(nInactFile).some(c => urlOf(c) === "/users/@me/profile" && c.method === "PATCH"), `hash=${plugin.entries[0].banner?.hash} bioPatches=${calls.slice(nInactFile).filter(c => urlOf(c) === "/users/@me/profile" && c.method === "PATCH").length}`);
+    check("Envoi direct actif → bouton 🔗 Bannière masqué", qa("#panel button[title^=\"Colle le lien Imgur d'une bannière\"]").length === 0);
+    await openTab("Réglages");
+    qa("#panel input[type=checkbox]")[5].click(); // envoi direct désactivé pour la suite (et pour tester le lien sur pp inactive)
+    await until(() => plugin.settings.directUpload === false, 5000);
+    await openTab("Mes pps");
+    await until(() => qa("#panel button[title^=\"Colle le lien Imgur d'une bannière\"]").length >= 2, 5000);
+    const nInactLink = calls.length;
+    window.__clipboard = "https://i.imgur.com/Zz9Yy8X.png";
+    qa("#panel button[title^=\"Colle le lien Imgur d'une bannière\"]")[0].click(); // pp n°1 (inactive)
+    check("Bannière lien sur pp inactive : rattachée sans modifier la bio active", await until(() => plugin.entries[0].banner?.hash === "Zz9Yy8X" && /quand cette pp sera active/.test(qa("#panel .pr-status.pr-ok").map(e => e.textContent).join(" | ")), 8000) && !calls.slice(nInactLink).some(c => urlOf(c) === "/users/@me/profile" && c.method === "PATCH"), `hash=${plugin.entries[0].banner?.hash} bioPatches=${calls.slice(nInactLink).filter(c => urlOf(c) === "/users/@me/profile" && c.method === "PATCH").length}`);
+    // Décorations et effets, sans contact avec Discord, GitHub ou le CDN.
+    plugin.settings.avatar3y3 = false;
+    plugin.settings.colorsEnabled = true;
+    const styleStart = calls.length;
+    const deco = "1287835633485877369", effect = "1158572178179108968";
+    const openStyle = () => q('#panel .pr-entry button[title="Décoration et effet de profil"]').click();
+    const tile = sku => q('[data-sku="' + sku + '"]');
+    openStyle();
+    check("Catalogue de décorations sur la pp inactive", await until(() => tile(deco) && btn("Enregistrer") && !btn("Enregistrer").disabled));
+    setValue(q(".pr-style input[type=text]"), "inconnu");
+    check("Recherche dans le catalogue", await until(() => !tile(deco)));
+    setValue(q(".pr-style input[type=text]"), "chat");
+    await until(() => tile(deco));
+    tile(deco).click();
+    await sleep(60);
+    q('[data-kind="effect"]').click();
+    await until(() => tile(effect));
+    tile(effect).click();
+    await sleep(60);
+    if (new URLSearchParams(location.search).has("preview")) {
+      q(".pr-style").scrollIntoView({ block: "center" });
+      window.__pre = true;
+      await new Promise(resolve => { window.__go = resolve; setTimeout(resolve, 3000); });
+    }
+    btn("Enregistrer").click();
+    check("Choix persistants sur pp inactive sans PATCH", await until(() => !q(".pr-style")) &&
+        dataStore["ProfileRotator.entries"][0].style?.effect === effect && plugin.entries[0].style?.decoration === deco &&
+        !calls.slice(styleStart).some(c => c.method === "PATCH"));
+    const looks = "/a" + deco + " fx" + effect;
+    await plugin.applyEntry(plugin.entries[0]);
+    check("Changement de pp avec les deux codes, les couleurs et la bannière", reveal(db.bio).includes(looks) && bannerOf(reveal(db.bio)) === "Zz9Yy8X" && colorsOf(reveal(db.bio)).length === 2, reveal(db.bio));
+    await plugin.publishBanner(plugin.entries[0]);
+    check("L’édition de bannière conserve les deux codes", reveal(db.bio).includes(looks) && storeBackup().text === "Ma bio actuelle");
+    await plugin.applyEntry(plugin.entries[1]);
+    check("La pp suivante ne reprend aucun accessoire, statut inchangé", !/fx\d|\/a\d/.test(reveal(db.bio)) && !calls.slice(styleStart).some(c => c.method === "PATCH" && urlOf(c).endsWith("/settings")), reveal(db.bio));
+    db.bio = "z".repeat(58);
+    window.__clientProfile = { bio: db.bio };
+    const beforeOver = calls.length;
+    openStyle();
+    check("Le compteur bloque une bio trop longue", await until(() => btn("Enregistrer")?.disabled && q(".pr-style strong")?.textContent.includes("en trop")));
+    q(".pr-style input[type=checkbox]").click();
+    check("Libérer les couleurs débloque la sauvegarde", await until(() => btn("Enregistrer") && !btn("Enregistrer").disabled));
+    btn("Enregistrer").click();
+    await until(() => !q(".pr-style"));
+    await plugin.applyEntry(plugin.entries[0]);
+    check("58 caractères, bannière et accessoires tiennent sans thème", db.bio.startsWith("z".repeat(58)) && db.bio.length <= 190 && reveal(db.bio).includes(looks) && !colorsOf(reveal(db.bio)).length && bannerOf(reveal(db.bio)) === "Zz9Yy8X", reveal(db.bio));
+    const activeSince = calls.length;
+    openStyle();
+    await until(() => btn("Appliquer au profil") && !btn("Appliquer au profil").disabled);
+    btn("Retirer").click();
+    await sleep(60);
+    btn("Appliquer au profil").click();
+    check("Retirer la décoration active sans changer la photo ou l’effet", await until(() => !q(".pr-style")) && !reveal(db.bio).includes("/a") && reveal(db.bio).includes("fx" + effect) &&
+        !calls.slice(activeSince).some(c => c.method === "PATCH" && bodyOf(c).avatar));
+    db.bio = "x".repeat(189); window.__clientProfile = { bio: db.bio };
+    const blocked = calls.length;
+    let touched = false, message = "";
+    try { await plugin.applyBio({ style: { effect }, beforeWrite: () => { touched = true; } }); } catch (e) { message = e.message; }
+    check("Garde-fou final avant toute écriture même si le texte a changé", !touched && /trop longue/.test(message) && !calls.slice(blocked).some(c => c.method === "PATCH") &&
+        calls.slice(beforeOver).every(c => c.method !== "PATCH" || (bodyOf(c).bio?.length ?? 0) <= 190), message);
+  } catch (e) {
+    check("Exception inattendue", false, e?.stack || String(e));
+  }
+  // état final pour la capture d'écran : onglet principal « Mes pps » propre
+  try {
+    await openTab("Mes pps");
+    await sleep(300);
+  } catch (e) { /* cosmétique */ }
+  out.calls = calls.map(c => ({ via: c.via, method: c.method, url: c.url, body: typeof c.body === "string" ? c.body.slice(0, 100) : (c.body?.avatar ? { avatar: c.body.avatar.slice(0, 30) + "…" } : c.body) }));
+  out.toasts = toasts;
+  out.dbgSwitches = window.__dbgSwitches;
+  out.trace = (dataStore["ProfileRotator.trace"] || []);
+  document.getElementById("out").textContent = JSON.stringify(out);
+  window.__done = true;
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>ProfileRotator — aperçu du recadrage</title>
+<style>
+  body { margin: 0; padding: 16px; background: #1e1f22; color: #eee; font: 13px/1.4 system-ui, sans-serif; width: 760px; }
+  .bd-button { background: #5865f2; color: #fff; border: 0; border-radius: 4px; padding: 4px 10px; margin: 2px; cursor: pointer; font-size: 13px; }
+  .bd-button:disabled { opacity: .5; }
+  .bd-text-input, .bd-select { background: #1e1f22; color: #eee; border: 1px solid #494b4f; border-radius: 4px; padding: 4px 6px; font: inherit; }
+  :root { --text-normal: #eee; --text-muted: #9a9b9e; --background-secondary-alt: #2b2d31; --background-secondary: #313338; --background-primary: #313338; --background-floating: #111; --text-positive: #57f287; --text-danger: #ed4245; }
+  #root { width: 740px; background: #313338; padding: 12px; border-radius: 8px; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<pre id="out" hidden></pre>
+<script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script>
+  window.module = { exports: {} };
+  window.BdApi = { React: window.React, Components: { Button: p => window.React.createElement("button", p, p.children) }, Data: { load: () => undefined, save: () => {} }, Logger: console };
+</script>
+<script src="ProfileRotator.plugin.js"></script>
+<script>
+  // le plugin n'est pas « démarré » ici : on injecte sa feuille de style à la main
+  document.head.appendChild(Object.assign(document.createElement("style"), { textContent: CSS }));
+</script>
+<script src="test/fixtures.js"></script>
+<script>
+(async () => {
+  const params = new URLSearchParams(location.search);
+  const kind = params.get("kind") || "banner";
+  const zoom = +(params.get("zoom") || 1);
+  const fxName = params.get("fx") || "banner.jpg";
+  const fx = window.FIXTURES.find(f => f.name === fxName);
+  const blob = await (await fetch(fx.dataUrl)).blob();
+  const file = new File([blob], fx.name, { type: blob.type });
+  window.__done = false;
+  window.__result = null;
+  function Host() {
+    const [out, setOut] = React.useState(null);
+    React.useEffect(() => {
+      if (!out) return;
+      (async () => {
+        const bmp = await createImageBitmap(out);
+        window.__result = { name: out.name, type: out.type, size: out.size, w: bmp.width, h: bmp.height };
+        const checks = [
+          { label: "Fichier image produit", ok: out.type === "image/png" && out.size > 0 },
+          { label: "Proportions du recadrage", ok: Math.abs(bmp.width - bmp.height * (kind === "banner" ? 2.5 : 1)) <= 2 }
+        ];
+        document.getElementById("out").textContent = JSON.stringify({ checks });
+        bmp.close();
+        window.__done = true;
+      })();
+    }, [out]);
+    return React.createElement("div", null,
+      React.createElement(PRCropper, { file, kind, onDone: f => setOut(f) }),
+      out ? React.createElement("p", null, `Résultat : ${out.name} (${out.type}, ${out.size} octets)`) : null);
+  }
+  ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(Host));
+  // règle le zoom / la position demandés dans l'URL, puis signale l'aperçu (capture) et laisse continuer (validation)
+  setTimeout(async () => {
+    const wait = ms => new Promise(r => setTimeout(r, ms));
+    for (let i = 0; i < 50 && !document.querySelector(".pr-crop-frame img"); i++) await wait(100);
+    await wait(400);
+    const range = document.querySelector(".pr-crop input[type=range]");
+    if (range && zoom !== 1) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(range, String(zoom));
+      range.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    const pos = params.get("pos");
+    if (pos) [...document.querySelectorAll(".pr-crop button")].find(b => b.textContent.trim() === pos)?.click();
+    await wait(400);
+    window.__go = () => [...document.querySelectorAll(".pr-crop button")].find(b => b.textContent.trim() === "Valider le recadrage")?.click();
+    window.__pre = true;
+  }, 200);
+})();
+</script>
+</body>
+</html>

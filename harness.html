@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>ProfileRotator — banc d'essai</title>
+<style>
+  body { margin: 0; padding: 16px; background: #1e1f22; color: #eee; font: 13px/1.4 system-ui, sans-serif; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: #9a9b9e; margin: 18px 0 8px; }
+  .card { display: grid; grid-template-columns: 96px 96px 1fr; gap: 12px; align-items: center; background: #2b2d31; border-radius: 8px; padding: 10px; margin-bottom: 8px; }
+  .card img { width: 96px; height: 96px; object-fit: cover; border-radius: 50%; background: #111; }
+  .card img.wide { border-radius: 6px; height: 48px; }
+  .row { display: flex; align-items: center; gap: 10px; margin: 3px 0; }
+  .sw { display: inline-flex; border-radius: 12px; overflow: hidden; border: 2px solid #111; }
+  .sw i { display: block; width: 18px; height: 18px; }
+  .mono { font-family: ui-monospace, Consolas, monospace; color: #bdbdbd; font-size: 12px; }
+  .grad { width: 140px; height: 20px; border-radius: 6px; border: 1px solid #111; }
+  .ok { color: #57f287; } .err { color: #ed4245; }
+  pre { background: #111; padding: 8px; border-radius: 6px; max-height: 300px; overflow: auto; font-size: 11px; }
+</style>
+</head>
+<body>
+<h2>Banc d'essai ProfileRotator (canvas · IndexedDB · couleurs)</h2>
+<div id="checks"></div>
+<h2>Images</h2>
+<div id="cards"></div>
+<h2>Résultats JSON</h2>
+<pre id="out"></pre>
+
+<script>
+  // Shims minimaux pour charger le plugin hors Discord
+  window.module = { exports: {} };
+  window.BdApi = { React: { createElement: () => null, useState: () => [null, () => {}], useEffect: () => {}, useRef: () => ({}) }, Components: {} };
+</script>
+<script src="ProfileRotator.plugin.js"></script>
+<script src="test/fixtures.js"></script>
+<script>
+(async () => {
+  const checks = document.getElementById("checks");
+  const cards = document.getElementById("cards");
+  const out = { checks: [], images: [] };
+  const check = (label, ok, detail = "") => {
+    out.checks.push({ label, ok, detail });
+    checks.insertAdjacentHTML("beforeend", `<div class="${ok ? "ok" : "err"}">${ok ? "✔" : "✖"} ${label}${detail ? " — " + detail : ""}</div>`);
+  };
+  const sw = c => `<span class="sw"><i style="background:${c.primary}"></i><i style="background:${c.accent}"></i></span>`;
+  const grad = c => `<span class="grad" style="background:linear-gradient(${c.primary},${c.accent})"></span>`;
+  const styles = ["vibrant", "natural", "dark"];
+  const rgbObj = hex => { const [r, g, b] = Core.hexToRgb(hex); return { r, g, b }; };
+  const dE = (h1, h2) => Core.deltaE(rgbObj(h1), rgbObj(h2));
+  const labOf = hex => Core.rgbToLab(...Core.hexToRgb(hex));
+  const chroma = hex => Core.chromaOf(labOf(hex));
+  const hueDist = (h1, h2) => { const a = labOf(h1), b = labOf(h2); let d = Math.abs(Math.atan2(a[2], a[1]) - Math.atan2(b[2], b[1])) * 180 / Math.PI; return Math.min(d, 360 - d); };
+
+  check("Plugin chargé (Core + Browser + classe exportée)", typeof Core === "object" && typeof Browser === "object" && typeof module.exports === "function" && !!module.exports.Core);
+  check("encode3y3 → caractères invisibles U+E0000+", [...Core.encode3y3("B{abc1234}")].every(ch => ch.codePointAt(0) > 0xE0000));
+
+  // IndexedDB : aller-retour d'un Blob
+  try {
+    const blob = new Blob([new Uint8Array([1, 2, 3, 255])], { type: "image/png" });
+    const key = "test_" + Date.now();
+    await Browser.Assets.put(key, blob);
+    const back = await Browser.Assets.get(key);
+    const bytes = back ? Array.from(new Uint8Array(await back.arrayBuffer())) : null;
+    const ok = back instanceof Blob && back.type === "image/png" && JSON.stringify(bytes) === "[1,2,3,255]";
+    await Browser.Assets.delete(key);
+    const gone = await Browser.Assets.get(key);
+    check("IndexedDB put/get/delete d'un Blob", ok && gone === undefined, `type=${back?.type} bytes=${JSON.stringify(bytes)} après delete=${gone}`);
+  } catch (e) { check("IndexedDB put/get/delete d'un Blob", false, String(e)); }
+
+  // data URL → File
+  const toFile = async fx => { const b = await (await fetch(fx.dataUrl)).blob(); return new File([b], fx.name, { type: b.type }); };
+
+  const expectations = {
+    "anim.gif": (fx, r) => [["1ère frame du GIF conservée (rouge, pas vert)", hueDist(r.natural.colors.primary, "#d7263d") < 12, r.natural.colors.primary], ["converti en PNG", r.vibrant.blob.type === "image/png", r.vibrant.blob.type]],
+    "alpha.png": (fx, r) => [["pixels transparents ignorés → vert, pas magenta", hueDist(r.natural.colors.primary, "#2ea043") < 12, r.natural.colors.primary], ["accent = cœur bleu", hueDist(r.natural.colors.accent, "#1f6feb") < 20, r.natural.colors.accent]],
+    "tiny.png": (fx, r) => [["agrandie à 512", r.vibrant.width === 512 && r.vibrant.height === 512, `${r.vibrant.width}x${r.vibrant.height}`]],
+    "banner.jpg": (fx, r) => [["reste en JPEG, largeur conservée", r.vibrant.blob.type === "image/jpeg" && r.vibrant.width === 1600, `${r.vibrant.blob.type} ${r.vibrant.width}x${r.vibrant.height}`], ["dégradé → primaire rose, accent bleu", hueDist(r.natural.colors.primary, "#ff6699") < 15 && hueDist(r.natural.colors.accent, "#3366ff") < 15, `${r.natural.colors.primary} ${r.natural.colors.accent}`]],
+    "gray.png": (fx, r) => [["gris : neutre (chroma < 8)", chroma(r.vibrant.colors.primary) < 8, chroma(r.vibrant.colors.primary).toFixed(1)], ["accent distinct (ΔE ≥ 10)", dE(r.vibrant.colors.primary, r.vibrant.colors.accent) >= 10, dE(r.vibrant.colors.primary, r.vibrant.colors.accent).toFixed(1)]],
+    "white.png": (fx, r) => [["quasi blanc : neutre, sans teinte inventée", chroma(r.vibrant.colors.primary) < 8, chroma(r.vibrant.colors.primary).toFixed(1)], ["ramené à L* ≤ 55", labOf(r.vibrant.colors.primary)[0] <= 55.6, labOf(r.vibrant.colors.primary)[0].toFixed(1)], ["accent distinct", dE(r.vibrant.colors.primary, r.vibrant.colors.accent) >= 10, r.vibrant.colors.accent]],
+    "black.png": (fx, r) => [["quasi noir : éclairci L* ≥ 32", labOf(r.vibrant.colors.primary)[0] >= 31.4, labOf(r.vibrant.colors.primary)[0].toFixed(1)], ["accent distinct", dE(r.vibrant.colors.primary, r.vibrant.colors.accent) >= 10, r.vibrant.colors.accent]],
+  };
+
+  for (const fx of window.FIXTURES) {
+    const isBanner = fx.name.startsWith("banner");
+    try {
+      const f = await toFile(fx);
+      const results = {};
+      for (const style of styles) {
+        results[style] = await Browser.importImage(f, { maxSize: isBanner ? 2048 : 1024, mask: isBanner ? "none" : "circle", style });
+      }
+      const base = results.vibrant;
+      const ref = fx.ref[0].hex;
+      const rec = { name: fx.name, kind: isBanner ? "banner" : "avatar", w: base.width, h: base.height, blobBytes: base.blob.size, type: base.blob.type,
+        vibrant: base.colors, natural: results.natural.colors, dark: results.dark.colors, refDominant: ref, dEref: +dE(ref, results.natural.colors.primary).toFixed(1) };
+      out.images.push(rec);
+      // contrôles automatiques
+      const exp = expectations[fx.name] ? expectations[fx.name](fx, results) : [];
+      const generic = [
+        ["primaire ≠ accent", dE(base.colors.primary, base.colors.accent) >= 10, dE(base.colors.primary, base.colors.accent).toFixed(1)],
+        ["format " + (fx.name.endsWith(".jpg") ? "JPEG" : "PNG"), base.blob.type === (fx.name.endsWith(".jpg") ? "image/jpeg" : "image/png"), base.blob.type],
+        ["L* dans la plage du style", labOf(base.colors.primary)[0] >= Core.STYLES.vibrant.lMin - 0.6 && labOf(base.colors.primary)[0] <= Core.STYLES.vibrant.lMax + 0.6, labOf(base.colors.primary)[0].toFixed(1)],
+      ];
+      if (!fx.name.endsWith(".jpg") && !isBanner) generic.push(["agrandie à 512 min., 1024 max.", Math.max(base.width, base.height) >= 512 && Math.max(base.width, base.height) <= 1024, `${base.width}x${base.height}`]);
+      const all = [...exp, ...generic];
+      for (const [label, ok, detail] of all) check(`${fx.name} : ${label}`, ok, String(detail));
+      cards.insertAdjacentHTML("beforeend", `<div class="card">
+        <img class="${isBanner ? "wide" : ""}" src="${fx.dataUrl}" title="original ${fx.name}">
+        <img class="${isBanner ? "wide" : ""}" src="${URL.createObjectURL(base.blob)}" title="après import">
+        <div>
+          <div class="mono">${fx.name} → ${base.width}×${base.height} · ${(base.blob.size / 1024).toFixed(0)} Ko · ${base.blob.type.replace("image/", "")} · ΔE(ref Pillow)=${rec.dEref}</div>
+          <div class="row"><span class="mono" style="width:52px">réf.</span>${sw({ primary: ref, accent: fx.ref[1]?.hex ?? ref })}<span class="mono">Pillow median-cut : ${fx.ref.map(r => `${r.hex} (${Math.round(r.weight * 100)}%)`).join(" ")}</span></div>
+          ${styles.map(s => `<div class="row"><span class="mono" style="width:52px">${s}</span>${sw(results[s].colors)}${grad(results[s].colors)}<span class="mono">${results[s].colors.primary} ${results[s].colors.accent}</span></div>`).join("")}
+        </div></div>`);
+    } catch (e) {
+      out.images.push({ name: fx.name, error: String(e) });
+      check(`${fx.name} : import`, false, String(e));
+    }
+  }
+  document.getElementById("out").textContent = JSON.stringify(out);
+  window.__done = true;
+})();
+</script>
+</body>
+</html>
