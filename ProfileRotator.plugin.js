@@ -1,7 +1,7 @@
 /**
  * @name ProfileRotator
  * @author robloxi
- * @version 0.6.0
+ * @version 0.6.1
  * @description Change ta pp Discord automatiquement (durée réglable par pp, ex. 3 jours) ou via un stock de pps, et adapte le profil via YABDP4Nitro : décorations et effets par pp, couleurs du thème extraites de la pp + bannière (associée, globale ou en rotation ; recadrage et envoi sur Imgur intégrés), cachées en 3y3 invisible dans la bio.
  */
 
@@ -994,7 +994,10 @@ const Api = (() => {
             for (const el of document.querySelectorAll(`img[src*="${marker}"], img[srcset*="${marker}"], [style*="${marker}"]`)) {
                 count++;
                 const text = `${el.getAttribute("src") ?? ""} ${el.getAttribute("srcset") ?? ""} ${el.getAttribute("style") ?? ""}`;
-                for (const m of text.matchAll(/\/avatars\/\d+\/([a-f0-9]{32})/g)) found.add(m[1]);
+                for (const part of text.split(marker).slice(1)) {
+                    const match = part.match(/^((?:a_)?[a-f0-9]{32})/);
+                    if (match) found.add(match[1]);
+                }
             }
             return { cached: me.avatar ?? null, displayed: [...found], elements: count };
         } catch (e) { return { error: describe(e) }; }
@@ -1243,7 +1246,7 @@ const Api = (() => {
 //  PLUGIN
 // ===========================================================================
 const PLUGIN_NAME = "ProfileRotator";
-const PLUGIN_VERSION = "0.6.0";
+const PLUGIN_VERSION = "0.6.1";
 /** Texte de la bio sans les codes 3y3 de thème, bannière, décoration et effet. */
 const bioText = bio => Core.stripPayloads(String(bio ?? ""), ["colors", "banner", "decoration", "effect"]).trim();
 const BANNER_MODES = [["paired", "Une bannière par pp (avec une bannière globale en secours)"], ["global", "Une bannière globale pour toutes les pps"], ["rotation", "Rotation indépendante des bannières"], ["none", "Pas de bannière"]];
@@ -1449,16 +1452,18 @@ class ProfileRotator {
 
     // ---- Cycle de vie
     start() {
+        this.stopped = false;
+        this.watchAvatar();
         this.bd.DOM.addStyle(PLUGIN_NAME, CSS);
         this.schedule();
         this.bd.Logger.log(PLUGIN_NAME, `démarré — ${this.entries.length} pp, ${this.banners.length} bannière(s), changement à ${this.settings.time}`);
         if (!this.settings.avatar3y3) setTimeout(() => this.clearStatus3y3().catch(e => this.logErr("nettoyage statut 3y3:", e)), 4000);
         if (this.settings.startupDiag !== false) setTimeout(() => this.runStartupDiagnostic().catch(e => this.logErr(e)), 5000);
         // Photo de l'état au démarrage (lecture seule : 1 requête) — utile pour vérifier ce que Discord et ton client affichent
-        setTimeout(() => this.snapshot().catch(e => this.logErr(e)), 6000);
+        this.timers.snapshot = setTimeout(() => this.snapshot().catch(e => this.logErr(e)), 12000);
         // Ton client garde ta fiche en cache d'une session à l'autre : si la rotation a eu lieu pendant qu'il
         // était fermé, il affiche encore l'ancienne pp. On la fait re-télécharger (1 lecture, aucune écriture).
-        setTimeout(() => this.resyncClientProfile().catch(e => this.logErr(e)), 9000);
+        this.timers.resync = setTimeout(() => this.runExclusive(() => this.resyncClientProfile()).catch(e => this.logErr(e)), 6000);
     }
     /** Ce que ton client garde en cache pour ta fiche (lecture seule) : bio, couleur de bannière, couleurs du thème. */
     clientProfileView() {
@@ -1475,6 +1480,42 @@ class ProfileRotator {
             };
         } catch (e) { return null; }
     }
+    // Un événement tardif peut rétablir l'ancienne pp après CURRENT_USER_UPDATE.
+    // Ne corriger que le cache, sur confirmation du serveur et pour le même compte.
+    async syncAvatarCache(source) {
+        const expected = this.state.lastAvatarHash;
+        const local = Api.localAvatarHash();
+        if (this.stopped || !this.settings.avatarReal || !expected || local === expected) return;
+        const me = this.bd.Webpack?.Stores?.UserStore?.getCurrentUser?.();
+        if (!me?.id) return;
+        const user = await Api.getUser().catch(() => null);
+        if (!user || this.stopped || user.id !== me.id || this.state.lastAvatarHash !== expected ||
+            Api.localAvatarHash() !== local || user.avatar !== expected) return;
+        Api.refreshLocalUser({ id: user.id, avatar: user.avatar });
+        await new Promise(resolve => setTimeout(resolve, 300));
+        const ui = Api.uiAvatarHashes();
+        const short = hash => hash?.slice(0, 6) || "aucun";
+        this.trace("pp", source, `Discord ${short(expected)} · client ${short(local)} → ${short(ui.cached)} · écran ${ui.displayed?.map(short).join(", ") || "—"}`);
+    }
+
+    watchAvatar() {
+        const store = this.bd.Webpack?.Stores?.UserStore;
+        if (!store?.addChangeListener || !store.removeChangeListener) return;
+        let observed = Api.localAvatarHash();
+        const onChange = () => {
+            const current = Api.localAvatarHash();
+            if (current === observed) return;
+            observed = current;
+            clearTimeout(this.timers.avatar);
+            if (!this.state.lastAvatarHash || current === this.state.lastAvatarHash) return;
+            this.timers.avatar = setTimeout(() => {
+                this.runExclusive(() => this.syncAvatarCache("changement tardif")).catch(e => this.logErr(e));
+            }, 1500);
+        };
+        store.addChangeListener(onChange);
+        this.unwatchAvatar = () => store.removeChangeListener(onChange);
+    }
+
     /** Re-télécharge ta fiche dans ton client (et corrige son cache si le téléchargement échoue). Renvoie un bilan. */
     async resyncClientProfile() {
         const before = this.clientProfileView();
@@ -1490,6 +1531,7 @@ class ProfileRotator {
             };
         } catch (e) { /* sans relecture : simple re-téléchargement */ }
         const res = await Api.refreshMyProfileCache(patch);
+        await this.syncAvatarCache("démarrage");
         const say = v => v ? `bio ${v.colors ? v.colors.join("/") : "sans couleurs"} · accent ${v.accentColor ?? "aucun"} · thème ${v.themeColors ?? "aucun"}${v.fetchAgeMs != null ? ` · fiche téléchargée il y a ${Math.round(v.fetchAgeMs / 1000)} s` : ""}` : "pas de fiche en cache";
         this.trace("cache", "démarrage", `avant : ${say(before)} → retéléchargé:${res.refreshed ? "oui" : "non"}${res.fetcher ? "" : " (fonction introuvable)"}${res.fetchError ? " · " + res.fetchError : ""} · corrigé:${res.updatedCache ? "oui" : "non"} → ${say(this.clientProfileView())}`);
         return res;
@@ -1585,6 +1627,11 @@ class ProfileRotator {
         }
     }
     stop() {
+        this.stopped = true;
+        this.unwatchAvatar?.();
+        clearTimeout(this.timers.avatar);
+        clearTimeout(this.timers.snapshot);
+        clearTimeout(this.timers.resync);
         clearInterval(this.timers.interval);
         clearTimeout(this.timers.timeout);
         this.bd.DOM.removeStyle(PLUGIN_NAME);
@@ -1699,6 +1746,7 @@ class ProfileRotator {
         };
         try {
             // Le contrôle de longueur doit précéder toute modification sur Discord.
+            let avatarUpdate;
             const applyPhoto = async () => {
                 // 1) La pp — avec vérification auprès de Discord et rafraîchissement de ton client
                 const avatarBlob = entry.avatar?.key ? await Browser.Assets.get(entry.avatar.key) : null;
@@ -1709,15 +1757,8 @@ class ProfileRotator {
                     if (!user || typeof user !== "object" || typeof user.avatar !== "string") user = await Api.getUser();
                     const hash = user.avatar;
                     if (typeof hash !== "string" || !hash) throw new Error("Discord n'a pas confirmé le changement d'avatar.");
-                    const refresh = Api.refreshLocalUser(user);
                     this.state.lastAvatarHash = hash;
-                    await new Promise(r => setTimeout(r, 800)); // laisse l'interface se redessiner
-                    const ui = Api.uiAvatarHashes();
-                    const short = h => (h ? `${h.slice(0, 6)}…` : "?");
-                    const uiText = ui.error ? ui.error : ui.displayed.length ? (ui.displayed.includes(hash) ? "à jour ✔" : `affiche encore ${ui.displayed.map(short).join(", ")}`) : "aucune pp affichée à l'écran";
-                    detail = `avatar Discord : ${short(before)} → ${short(hash)} · interface : ${uiText} · cache du client : ${ui.cached === hash ? "à jour ✔" : short(ui.cached)}${refresh.dispatched ? " · client prévenu (CURRENT_USER_UPDATE)" : refresh.mutated ? " · client corrigé" : ""}`;
-                    if (before && before === hash) failed.push(`Discord a renvoyé le même avatar (${short(hash)}) — image identique à celle déjà en place ?`);
-                    if (ui.displayed?.length && !ui.displayed.includes(hash)) notes.push("ton interface affiche encore l'ancienne pp (change de salon ou rouvre ton profil pour la rafraîchir)");
+                    avatarUpdate = { before, hash, refresh: Api.refreshLocalUser(user) };
                     done.unshift("pp");
                 }
                 if (s.avatar3y3) {
@@ -1762,6 +1803,17 @@ class ProfileRotator {
                 colors: entry.style?.omitTheme ? null : s.colorsEnabled ? colors : "keep",
                 bannerHash, accentColor, keepBannerOnFailure: bannerFailed, style, beforeWrite: applyPhoto
             });
+            if (avatarUpdate) {
+                const { before, hash, refresh } = avatarUpdate;
+                await new Promise(resolve => setTimeout(resolve, 500));
+                await this.syncAvatarCache("après rotation");
+                const ui = Api.uiAvatarHashes();
+                const short = h => (h ? `${h.slice(0, 6)}…` : "?");
+                const uiText = ui.error ? ui.error : ui.displayed.length ? (ui.displayed.every(h => h === hash) ? "à jour ✔" : `affiche encore ${ui.displayed.map(short).join(", ")}`) : "aucune pp affichée à l'écran";
+                detail = `avatar Discord : ${short(before)} → ${short(hash)} · interface : ${uiText} · cache du client : ${ui.cached === hash ? "à jour ✔" : short(ui.cached)}${refresh.dispatched ? " · client prévenu (CURRENT_USER_UPDATE)" : refresh.mutated ? " · client corrigé" : ""}`;
+                if (before === hash) notes.push("cette pp était déjà en place");
+                if (ui.cached !== hash || ui.displayed?.some(h => h !== hash)) notes.push("l’interface affiche encore une ancienne pp");
+            }
             if (style?.decoration) done.push("décoration");
             if (style?.effect) done.push("effet");
             if (bio.keptPrevious) done.push("bannière (inchangée)");
@@ -2368,7 +2420,7 @@ class ProfileRotator {
             L.push(`Compte : ${me.username ?? "?"} (id se terminant par …${String(me.id).slice(-6)})`);
             L.push(`Avatar selon Discord (ce que voient les autres) : ${short(me.avatar)}`);
             L.push(`Avatar en cache dans ton client : ${short(local)} — ${local === (me.avatar ?? null) ? "identique ✔" : "DIFFÉRENT ⚠ ton client n'a pas rafraîchi"}`);
-            L.push(`Avatar affiché à l'écran : ${ui.error ? ui.error : ui.displayed.length ? `${ui.displayed.map(short).join(", ")} (${ui.elements} image(s)) — ${ui.displayed.includes(me.avatar) ? "à jour ✔" : "ANCIEN ⚠ change de salon ou rouvre ton profil"}` : "aucune image de ta pp à l'écran en ce moment"}`);
+            L.push(`Avatar affiché à l'écran : ${ui.error ? ui.error : ui.displayed.length ? `${ui.displayed.map(short).join(", ")} (${ui.elements} image(s)) — ${ui.displayed.every(h => h === me.avatar) ? "à jour ✔" : "ANCIEN ⚠ change de salon ou rouvre ton profil"}` : "aucune image de ta pp à l'écran en ce moment"}`);
         }
         try {
             const prof = await Api.getMyProfile();

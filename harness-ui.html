@@ -39,6 +39,13 @@
   const tagReveal = t => [...String(t ?? "")].map(ch => { const cp = ch.codePointAt(0); return cp > 0xE0000 && cp < 0xE0080 ? String.fromCodePoint(cp - 0xE0000) : ch; }).join("");
   window.__clientProfile = { bio: "Ma bio actuelle" };
   window.__profileChanges = 0; // emitChange() du store : l'interface est prévenue de relire ta fiche
+  const avatarListeners = new Set();
+  const UserStore = {
+    getCurrentUser: () => ME,
+    addChangeListener: fn => avatarListeners.add(fn),
+    removeChangeListener: fn => avatarListeners.delete(fn)
+  };
+  const setLocalAvatar = hash => { ME.avatar = hash; avatarListeners.forEach(fn => fn()); };
   const UserProfileStore = {
     getUserProfile() {
       const p = window.__clientProfile;
@@ -72,6 +79,7 @@
     if (record) calls.push({ via: "http", method, url, body });
     if (window.__failApi && method === "PATCH") throw new Error("Discord HTTP 500: boomer");
     if (url === "/users/@me/profile") {
+      if (method === "PATCH" && window.__revertAvatar) setLocalAvatar("ancienne");
       if (method === "PATCH") { db.bio = window.__apiLoseBio ? "" : body.bio; if ("accent_color" in body) db.accent_color = body.accent_color; return Promise.resolve({ bio: db.bio, accent_color: db.accent_color ?? null }); }
       return Promise.resolve({ bio: window.__apiBioEmpty ? "" : db.bio, user_profile: { accent_color: db.accent_color ?? null } });
     }
@@ -104,8 +112,8 @@
     UI: { showToast: (msg, opts) => toasts.push({ msg, type: opts?.type }) },
     Clipboard: { paste: () => window.__clipboardHang ? new Promise(() => {}) : Promise.resolve(window.__clipboard ?? null) },
     Webpack: MODE === "http"
-      ? { getByKeys: (...keys) => (keys.includes("patch") ? fakeHttp : keys.includes("_dispatcher") ? { _dispatcher: dispatcher } : null), getModule: () => null, getModules: () => [namesakeModule, profileHelpers], Stores: { UserStore: { getCurrentUser: () => ME }, UserProfileStore } }
-      : { getByKeys: () => null, getModule: () => null, getModules: () => [], Stores: { UserStore: { getCurrentUser: () => ME }, UserProfileStore, AuthenticationStore: { getToken: () => "fake-token" }, PresenceStore: { getActivities: () => [{ id: "custom", name: "Custom Status", state: db.status, emoji: null }] } } },
+      ? { getByKeys: (...keys) => (keys.includes("patch") ? fakeHttp : keys.includes("_dispatcher") ? { _dispatcher: dispatcher } : null), getModule: () => null, getModules: () => [namesakeModule, profileHelpers], Stores: { UserStore, UserProfileStore } }
+      : { getByKeys: () => null, getModule: () => null, getModules: () => [], Stores: { UserStore, UserProfileStore, AuthenticationStore: { getToken: () => "fake-token" }, PresenceStore: { getActivities: () => [{ id: "custom", name: "Custom Status", state: db.status, emoji: null }] } } },
     Net: {
       fetch: async (url, opts) => {
         calls.push({ via: "fetch", url, method: opts?.method, headers: opts?.headers, body: opts?.body });
@@ -238,10 +246,14 @@
 
     // --- 3) « Appliquer la pp suivante maintenant »
     const t0 = calls.length;
+    window.__revertAvatar = true;
     btn("Appliquer la pp suivante maintenant").click();
     await until(() => calls.slice(t0).some(c => urlOf(c) === "/users/@me/profile" && c.method === "PATCH"), 15000);
-    await sleep(400);
+    await until(() => plugin.state.activeIndex === 0 && !!plugin.lastResult.avatar);
+    await sleep(60);
+    window.__revertAvatar = false;
     const c1 = calls.slice(t0);
+    check("La mise à jour de la bio ne laisse pas revenir la pp précédente", ME.avatar === db.avatarHash && c1.filter(c => c.method === "PATCH" && bodyOf(c)?.avatar).length === 1);
     const via = MODE === "http" ? "http" : "fetch";
     check("Appels Discord via " + via, c1.filter(isDiscord).length > 0 && c1.filter(isDiscord).every(c => c.via === via), [...new Set(c1.map(c => c.via))].join(","));
     check("Avatar : PATCH /users/@me avec data URL image", /^data:image\/(png|jpeg);base64,/.test(bodyOf(c1.find(c => urlOf(c) === "/users/@me" && c.method === "PATCH") ?? {})?.avatar ?? ""));
@@ -554,7 +566,17 @@
     // Au démarrage : le client affichait la fiche d'une précédente session → resynchronisée sur ce que Discord a vraiment
     window.__clientProfile = { userId: "1", bio: "ancienne version gardée d'une session à l'autre" };
     const nFetch3 = window.__profileFetches.length, nPatch3 = calls.filter(c => c.method === "PATCH").length;
+    setLocalAvatar("ancienne");
     const rs = await resyncClientProfile();
+    check("Démarrage : l’ancienne pp en cache est corrigée sans renvoyer la photo", ME.avatar === db.avatarHash && calls.filter(c => c.method === "PATCH").length === nPatch3);
+    setLocalAvatar("session-précédente");
+    check("Retour tardif à la pp précédente : correction du cache uniquement", await until(() => ME.avatar === db.avatarHash, 4000) && calls.filter(c => c.method === "PATCH").length === nPatch3);
+    const currentAvatar = db.avatarHash;
+    db.avatarHash = "externe";
+    setLocalAvatar("externe");
+    await plugin.syncAvatarCache("test externe");
+    check("Changement externe confirmé par Discord : aucune réapplication de la pp du plugin", ME.avatar === "externe" && calls.filter(c => c.method === "PATCH").length === nPatch3);
+    setLocalAvatar(db.avatarHash = currentAvatar);
     check("Au démarrage : ta fiche en cache est resynchronisée sur ce que Discord a vraiment (1 lecture, aucune écriture)", rs.refreshed === (MODE === "http") && (MODE !== "http" || window.__profileFetches.length === nFetch3 + 1) && calls.filter(c => c.method === "PATCH").length === nPatch3 && reveal(window.__clientProfile?.bio ?? "").startsWith("Ma bio actuelle ") && /avant : bio sans couleurs/.test(lastTrace("cache", "démarrage")?.extra ?? ""), `${JSON.stringify(rs)} | bio=${reveal(window.__clientProfile?.bio ?? "")} | ${lastTrace("cache", "démarrage")?.extra}`);
     if (!reveal(window.__clientProfile?.bio ?? "").startsWith("Ma bio actuelle ")) window.__clientProfile = { userId: "1", bio: db.bio }; // ce test seul ne doit pas polluer la suite
     // La photo de diagnostic (Outils & Bio) doit être complète : aucune erreur interne cachée dans un champ
